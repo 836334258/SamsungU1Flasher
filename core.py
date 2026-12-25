@@ -32,6 +32,15 @@ BATTERY_LEVEL_RE = re.compile(r"^\s*level:\s*(\d+)\s*$", re.MULTILINE)
 
 # 北美高通同硬件互刷家族（U / U1 / W 共享硬件平台）
 NORTH_AMERICA_FAMILY = {"U", "U1", "W"}
+# 大中华区高通同硬件互刷区域（0 系机型：国行 CHC / 港版 TGY / 台版 BRI）
+GREATER_CHINA_CSCS = {"CHC", "TGY", "BRI"}
+NORTH_AMERICA_CSCS = {"XAA", "TMB", "ATT", "VZW", "CHA", "XAC", "XAR", "AIO", "TMK"}
+
+GREATER_CHINA_OPTIONS: List[tuple[str, str, str, str]] = [
+    ("CHC", "国行公开版 (CHC)", "CHC (国行公开版)", "国行系统生态完整、内置通话录音与三星 Pay，适合大陆日常使用"),
+    ("TGY", "港版公开版 (TGY)", "TGY (港版)", "原生内置完整 Google 服务、无运营商定制，支持简体/繁体中文"),
+    ("BRI", "台版公开版 (BRI)", "BRI (台版)", "原生内置完整 Google 服务、台湾地区网络与系统配置，支持简体/繁体中文"),
+]
 
 MIN_SAFE_BATTERY_PCT = 35
 MIN_FREE_DISK_GB = 20.0
@@ -700,6 +709,7 @@ def evaluate_flash_safety(
     need_download: bool,
     adb_info: Optional[AdbDeviceInfo],
     is_update_mode: bool = False,
+    target_csc: str = "",
 ) -> SafetyCheckReport:
     """集中执行 6 道防变砖安全闸校验。"""
     blockers: List[str] = []
@@ -714,22 +724,39 @@ def evaluate_flash_safety(
         else:
             notes.append(disk_msg)
 
-    # 闸 2：机型硬件兼容性校验 + 跨刷防呆
+    # 闸 2：机型硬件兼容性校验 + 跨刷防呆（含国行/港版/台版跨区 CSC 防呆）
     if adb_info and adb_info.state == "device" and adb_info.model:
         compat, is_cross, compat_msg = validate_hardware_compatibility(adb_info.model, target_model)
         if not compat:
             blockers.append(compat_msg)
         else:
             notes.append(compat_msg)
+            dev_csc = (adb_info.active_csc or "").strip().upper()
+            tgt_csc = (target_csc or "").strip().upper()
+            is_cross_region_csc = (
+                bool(dev_csc and tgt_csc and dev_csc != tgt_csc)
+                and (dev_csc in GREATER_CHINA_CSCS or tgt_csc in GREATER_CHINA_CSCS)
+            )
             if is_cross and is_update_mode:
                 blockers.append(
                     f"模式不匹配：当前手机为 {adb_info.model}，目标为 {target_model} 属于跨版本刷写，"
-                    "不能使用「无损系统更新（HOME_CSC）」，请改用「一键刷成 U1 无锁版」或「一键还原原厂」。"
+                    "不能使用「无损系统更新（HOME_CSC）」，请改用清空数据的跨刷模式或「一键还原原厂」。"
                 )
             elif is_cross and use_home_csc:
                 warnings.append(
                     f"高危提醒：{adb_info.model} → {target_model} 属于跨版本刷写，使用 HOME_CSC 极易卡开机！"
                 )
+            elif is_cross_region_csc and is_update_mode:
+                blockers.append(
+                    f"跨区模式不匹配：当前手机区域为 {dev_csc}，目标为 {tgt_csc}（国行/港版/台版跨区互刷），"
+                    "不能使用「无损系统更新（HOME_CSC）」，请改用「一键刷国行 / 港版 / 台版（清空数据）」。"
+                )
+            elif is_cross_region_csc and use_home_csc:
+                warnings.append(
+                    f"高危提醒：{dev_csc} → {tgt_csc} 属于国行/港版/台版跨区刷写，使用 HOME_CSC 极易卡开机或谷歌服务异常！"
+                )
+            elif is_cross_region_csc:
+                notes.append(f"大中华区跨区校验通过：{dev_csc} → {tgt_csc}（已采用 CSC 清空数据模式）。")
 
     # 闸 3：BL 防回滚校验
     if adb_info and adb_info.bl_decimal is not None and target_version and target_version.bl_decimal is not None:
@@ -839,6 +866,57 @@ def normalize_model(raw_input: str, force_u1: bool = True) -> ModelNormalizeResu
         warning=(
             f"高危提示：你输入的后缀为 “{suffix}”（常见于欧版/国行/港版/韩版），"
             "硬件或分区与美版 U1 不兼容！切勿给非北美版机器强刷 U1。"
+        ),
+    )
+
+
+def normalize_greater_china_model(raw_input: str) -> ModelNormalizeResult:
+    """将用户输入型号规范化为大中华区高通 0 系型号（适用于国行 CHC / 港版 TGY / 台版 BRI）。"""
+    cleaned = re.sub(r"\s+", "", raw_input or "").upper()
+    if not cleaned:
+        return ModelNormalizeResult(
+            raw_input=raw_input,
+            target_model="",
+            valid=False,
+            message="请输入国行/港版/台版 0 系型号，例如：SM-F9360、SM-S9280、F9360",
+        )
+
+    match = MODEL_CORE_RE.match(cleaned)
+    if not match:
+        normalized = cleaned if cleaned.startswith("SM-") else f"SM-{cleaned}"
+        return ModelNormalizeResult(
+            raw_input=raw_input,
+            target_model=normalized,
+            valid=False,
+            message="型号格式无法识别，请输入如 SM-F9360 / SM-S9280 / F9360",
+        )
+
+    base_code, suffix = match.group(1), match.group(2)
+    target = f"SM-{base_code}0"
+
+    if suffix == "0":
+        return ModelNormalizeResult(
+            raw_input=raw_input,
+            target_model=target,
+            valid=True,
+            message=f"目标型号：{target}（大中华区 0 版硬件，支持国行/港版/台版互刷）",
+        )
+    if suffix == "":
+        return ModelNormalizeResult(
+            raw_input=raw_input,
+            target_model=target,
+            valid=True,
+            message=f"已自动补全大中华区 0 版型号：{target}",
+        )
+
+    return ModelNormalizeResult(
+        raw_input=raw_input,
+        target_model=target,
+        valid=True,
+        message=f"已映射为 0 系目标型号：{target}",
+        warning=(
+            f"高危提示：当前型号后缀为 “{suffix}”，并非大中华区 0 版硬件（国行/港版/台版通常为 SM-xxxx0）！"
+            "切勿给美版(U/U1)/欧版(B)/韩版(N)强刷国行/港版/台版固件。"
         ),
     )
 

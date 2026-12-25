@@ -19,6 +19,9 @@ from typing import Callable, List, Optional
 
 from core import (
     CSC_PRESETS,
+    GREATER_CHINA_OPTIONS,
+    NORTH_AMERICA_CSCS,
+    NORTH_AMERICA_FAMILY,
     SAMSUNG_USB_DRIVER_URL,
     AdbClient,
     AdbDeviceInfo,
@@ -47,24 +50,28 @@ from core import (
     locate_app_icon,
     locate_samloader_exe,
     logs_dir,
+    normalize_greater_china_model,
     normalize_model,
     parse_detect_json,
     parse_firmware_versions,
     save_backup_profile,
     scan_download_progress,
+    split_samsung_model,
     update_profile_pit_path,
     validate_hardware_compatibility,
 )
 
 
-APP_TITLE = "三星美版 U1 一键刷机、无损更新与救砖工具 (SamsungU1Flasher)"
-APP_VERSION = "v1.3.0"
+APP_TITLE = "三星美版 U1 / 国行·港版·台版一键刷机与救砖工具 (SamsungU1Flasher)"
+APP_VERSION = "v1.4.0"
 
 COLOR_BG = "#F3F6FA"
 COLOR_CARD = "#FFFFFF"
 COLOR_BORDER = "#DCE3EE"
 COLOR_PRIMARY = "#1428A0"
 COLOR_PRIMARY_HOVER = "#1E3AC8"
+COLOR_CN = "#4F46E5"
+COLOR_CN_HOVER = "#4338CA"
 COLOR_UPDATE = "#0F766E"
 COLOR_UPDATE_HOVER = "#115E59"
 COLOR_RESTORE = "#B45309"
@@ -220,7 +227,7 @@ class SamsungU1FlasherApp:
 
         tk.Label(
             header,
-            text=f"{APP_VERSION}  |  一键刷 U1 / 一键无损更新 / 一键还原救砖  |  6 道防变砖安全闸",
+            text=f"{APP_VERSION}  |  美版 U1 / 国行·港版·台版 / 无损更新 / 还原救砖  |  6 道防变砖安全闸",
             bg=COLOR_PRIMARY,
             fg="#CBD5E1",
             font=("Microsoft YaHei UI", 9),
@@ -404,15 +411,15 @@ class SamsungU1FlasherApp:
         )
         self.lbl_bl_tip.pack(fill="x", pady=(4, 0))
 
-        # 卡片 3：三大场景化一键按钮 + 常用参数
-        card_act = self._make_card(parent, "3. 三大一键操作（按场景自动选最安全方案）")
+        # 卡片 3：四大场景化一键按钮 + 常用参数
+        card_act = self._make_card(parent, "3. 四大一键操作（按场景自动选最安全方案）")
 
         big_btns = tk.Frame(card_act, bg=COLOR_CARD)
         big_btns.pack(fill="x", pady=(6, 6))
 
         self.btn_flash_u1 = tk.Button(
             big_btns,
-            text="一键刷成 U1 无锁版\n(首次 U→U1 跨刷 · 清空数据最稳)",
+            text="一键刷美版 U1 无锁版\n(美版 U→U1 跨刷 · 清空数据)",
             bg=COLOR_PRIMARY,
             fg="#FFFFFF",
             activebackground=COLOR_PRIMARY_HOVER,
@@ -420,15 +427,31 @@ class SamsungU1FlasherApp:
             relief="flat",
             cursor="hand2",
             font=("Microsoft YaHei UI", 9, "bold"),
-            padx=14,
+            padx=10,
             pady=7,
             command=self._on_one_click_u1,
         )
-        self._register(self.btn_flash_u1).pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self._register(self.btn_flash_u1).pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+        self.btn_flash_cn = tk.Button(
+            big_btns,
+            text="一键刷国行 / 港版 / 台版\n(0 系 CHC·TGY·BRI · 清空数据)",
+            bg=COLOR_CN,
+            fg="#FFFFFF",
+            activebackground=COLOR_CN_HOVER,
+            activeforeground="#FFFFFF",
+            relief="flat",
+            cursor="hand2",
+            font=("Microsoft YaHei UI", 9, "bold"),
+            padx=10,
+            pady=7,
+            command=self._on_one_click_greater_china,
+        )
+        self._register(self.btn_flash_cn).pack(side="left", fill="x", expand=True, padx=(0, 6))
 
         self.btn_ota_update = tk.Button(
             big_btns,
-            text="一键无损系统更新\n(已是 U1 升级 · HOME_CSC 保留数据)",
+            text="一键无损系统更新\n(同系同区升级 · HOME_CSC 保留数据)",
             bg=COLOR_UPDATE,
             fg="#FFFFFF",
             activebackground=COLOR_UPDATE_HOVER,
@@ -436,11 +459,11 @@ class SamsungU1FlasherApp:
             relief="flat",
             cursor="hand2",
             font=("Microsoft YaHei UI", 9, "bold"),
-            padx=14,
+            padx=10,
             pady=7,
             command=self._on_one_click_update,
         )
-        self._register(self.btn_ota_update).pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self._register(self.btn_ota_update).pack(side="left", fill="x", expand=True, padx=(0, 6))
 
         self.btn_restore = tk.Button(
             big_btns,
@@ -452,7 +475,7 @@ class SamsungU1FlasherApp:
             relief="flat",
             cursor="hand2",
             font=("Microsoft YaHei UI", 9, "bold"),
-            padx=14,
+            padx=10,
             pady=7,
             command=self._on_one_click_restore,
         )
@@ -581,7 +604,15 @@ class SamsungU1FlasherApp:
     def _bind_events(self) -> None:
         self.var_model_input.trace_add("write", lambda *_: self._update_model_preview())
         self.var_csc.trace_add("write", lambda *_: self._update_model_preview())
+        self.combo_csc.bind("<<ComboboxSelected>>", self._on_csc_preset_selected)
         self.combo_version.bind("<<ComboboxSelected>>", lambda *_: self._refresh_bl_banner())
+
+    def _on_csc_preset_selected(self, _event: object = None) -> None:
+        csc = extract_csc_code(self.var_csc.get())
+        # 选择国行/港版/台版/欧版/韩版等非北美区域时，自动关闭 U1 映射避免错配 SM-xxxxU1
+        if csc and csc not in NORTH_AMERICA_CSCS and self.var_auto_u1.get():
+            self.var_auto_u1.set(False)
+            self._update_model_preview()
 
     def _refresh_backup_label(self) -> None:
         self.backup_profile = load_backup_profile()
@@ -854,7 +885,15 @@ class SamsungU1FlasherApp:
             self.backup_profile = profile
             self.var_adb_summary.set(f"开机 ADB：{info.summary_line()}")
             if info.model:
+                parts = split_samsung_model(info.model)
+                if parts and parts[1] and parts[1] not in NORTH_AMERICA_FAMILY:
+                    self.var_auto_u1.set(False)
                 self.var_model_input.set(info.model)
+                if parts and parts[1] and parts[1] not in NORTH_AMERICA_FAMILY and info.active_csc:
+                    for preset in CSC_PRESETS:
+                        if extract_csc_code(preset) == info.active_csc.upper():
+                            self.var_csc.set(preset)
+                            break
             self._set_device_badge(f"ADB：{info.model or info.serial} (BL:{info.bl_bit or '?'})", True)
             self._refresh_backup_label()
             self._refresh_bl_banner()
@@ -1070,6 +1109,8 @@ class SamsungU1FlasherApp:
 
     def _on_one_click_u1(self) -> None:
         """场景 1：一键刷成美版公开无锁 U1（强制 CSC 清空数据，最稳妥）。"""
+        if extract_csc_code(self.var_csc.get()) not in NORTH_AMERICA_CSCS:
+            self.var_csc.set(CSC_PRESETS[0])
         target = self._get_validated_target(force_u1_override=True)
         if not target:
             return
@@ -1083,6 +1124,190 @@ class SamsungU1FlasherApp:
             is_update_mode=False,
             selected_ver=self._get_selected_version_info(),
         )
+
+    def _on_one_click_greater_china(self) -> None:
+        """场景 2：一键刷入国行 (CHC) / 港版 (TGY) / 台版 (BRI) 0 系官方固件（CSC 清空数据）。"""
+        picked = self._prompt_greater_china_target()
+        if not picked:
+            return
+        model, csc, preset_label, region_label = picked
+
+        self.var_auto_u1.set(False)
+        self.var_model_input.set(model)
+        self.var_csc.set(preset_label)
+        self._update_model_preview()
+
+        self._start_pipeline(
+            mode_title=f"一键刷入{region_label}（清空数据）",
+            model=model,
+            csc=csc,
+            use_home_csc=False,
+            flash_after=True,
+            is_update_mode=False,
+            selected_ver=None,
+        )
+
+    def _prompt_greater_china_target(self) -> Optional[tuple[str, str, str, str]]:
+        """弹出国行 / 港版 / 台版目标选择窗口，自动校验 0 系机型并在跨硬件时高亮提醒。"""
+        dlg = tk.Toplevel(self.root)
+        dlg.title("选择目标区域：国行 / 港版 / 台版（0 系官方包）")
+        dlg.configure(bg=COLOR_BG)
+        dlg.resizable(False, False)
+        dlg.transient(self.root)
+        dlg.grab_set()
+
+        result_box: dict = {"value": None}
+
+        # 默认预填：若已连 ADB 且为 0 系机则直接填真机型号；否则沿用输入框内容
+        initial_raw = (
+            self.connected_adb_info.model
+            if (self.connected_adb_info and self.connected_adb_info.model)
+            else self.var_model_input.get().strip()
+        ) or "SM-F9360"
+        cur_csc = extract_csc_code(self.var_csc.get())
+        default_csc = cur_csc if cur_csc in ("CHC", "TGY", "BRI") else "CHC"
+
+        var_raw_model = tk.StringVar(value=initial_raw)
+        var_region_csc = tk.StringVar(value=default_csc)
+
+        wrap = tk.Frame(dlg, bg=COLOR_CARD, padx=16, pady=14, highlightbackground=COLOR_BORDER, highlightthickness=1)
+        wrap.pack(fill="both", expand=True, padx=12, pady=12)
+
+        tk.Label(
+            wrap,
+            text="一键刷入国行 / 港版 / 台版官方固件（适用 0 系高通机型）",
+            bg=COLOR_CARD,
+            fg=COLOR_CN,
+            font=("Microsoft YaHei UI", 10, "bold"),
+            anchor="w",
+        ).pack(fill="x", pady=(0, 8))
+
+        row_m = tk.Frame(wrap, bg=COLOR_CARD)
+        row_m.pack(fill="x", pady=(0, 6))
+        tk.Label(row_m, text="目标机型：", bg=COLOR_CARD, fg=COLOR_TEXT, font=("Microsoft YaHei UI", 9)).pack(side="left")
+        entry_m = ttk.Entry(row_m, textvariable=var_raw_model, width=18, font=("Consolas", 10, "bold"))
+        entry_m.pack(side="left", padx=(4, 10))
+        lbl_preview = tk.Label(row_m, text="", bg=COLOR_CARD, fg=COLOR_SUCCESS, font=("Microsoft YaHei UI", 9, "bold"), anchor="w")
+        lbl_preview.pack(side="left", fill="x", expand=True)
+
+        lbl_warn = tk.Label(
+            wrap,
+            text="",
+            bg=COLOR_DANGER_BG,
+            fg=COLOR_DANGER,
+            font=("Microsoft YaHei UI", 8, "bold"),
+            anchor="w",
+            justify="left",
+            wraplength=520,
+            padx=8,
+            pady=5,
+        )
+
+        tk.Label(
+            wrap,
+            text="选择要刷入的目标地区版本（跨区互刷将自动采用 CSC 清空数据模式以防卡开机）：",
+            bg=COLOR_CARD,
+            fg=COLOR_MUTED,
+            font=("Microsoft YaHei UI", 8),
+            anchor="w",
+        ).pack(fill="x", pady=(6, 4))
+
+        for code, title, _preset, desc in GREATER_CHINA_OPTIONS:
+            opt_frame = tk.Frame(wrap, bg=COLOR_BG, padx=10, pady=6)
+            opt_frame.pack(fill="x", pady=3)
+            tk.Radiobutton(
+                opt_frame,
+                text=title,
+                value=code,
+                variable=var_region_csc,
+                bg=COLOR_BG,
+                fg=COLOR_TEXT,
+                activebackground=COLOR_BG,
+                font=("Microsoft YaHei UI", 9, "bold"),
+                anchor="w",
+            ).pack(fill="x")
+            tk.Label(
+                opt_frame,
+                text=f"    {desc}",
+                bg=COLOR_BG,
+                fg=COLOR_MUTED,
+                font=("Microsoft YaHei UI", 8),
+                anchor="w",
+            ).pack(fill="x")
+
+        def refresh_preview(*_: object) -> None:
+            res = normalize_greater_china_model(var_raw_model.get())
+            csc_code = var_region_csc.get()
+            if res.valid:
+                lbl_preview.configure(text=f"→ {res.target_model} ({csc_code})", fg=COLOR_SUCCESS)
+            else:
+                lbl_preview.configure(text=res.message, fg=COLOR_DANGER)
+
+            warn_parts: List[str] = []
+            if res.warning:
+                warn_parts.append(res.warning)
+            if self.connected_adb_info and self.connected_adb_info.state == "device" and self.connected_adb_info.model and res.valid:
+                compat, _, compat_msg = validate_hardware_compatibility(self.connected_adb_info.model, res.target_model)
+                if not compat:
+                    warn_parts.append(f"当前已连真机拦截提醒：{compat_msg}")
+
+            if warn_parts:
+                lbl_warn.configure(text="\n".join(warn_parts))
+                if not lbl_warn.winfo_ismapped():
+                    lbl_warn.pack(fill="x", pady=(2, 4), after=row_m)
+            elif lbl_warn.winfo_ismapped():
+                lbl_warn.pack_forget()
+
+        var_raw_model.trace_add("write", refresh_preview)
+        var_region_csc.trace_add("write", refresh_preview)
+        refresh_preview()
+
+        btns = tk.Frame(wrap, bg=COLOR_CARD)
+        btns.pack(fill="x", pady=(10, 0))
+
+        def on_confirm() -> None:
+            res = normalize_greater_china_model(var_raw_model.get())
+            if not res.valid:
+                messagebox.showwarning("型号无效", res.message, parent=dlg)
+                return
+            csc_code = var_region_csc.get()
+            matched = next((item for item in GREATER_CHINA_OPTIONS if item[0] == csc_code), GREATER_CHINA_OPTIONS[0])
+            if res.warning:
+                ok = messagebox.askyesno(
+                    "跨硬件区域确认",
+                    f"{res.warning}\n\n（注意：若当前连接的是非 0 版真机，后续 6 道防变砖安全闸仍会强制拦截。）\n确定仍以 {res.target_model} ({csc_code}) 继续吗？",
+                    icon="warning",
+                    parent=dlg,
+                )
+                if not ok:
+                    return
+            result_box["value"] = (res.target_model, matched[0], matched[2], matched[1])
+            dlg.destroy()
+
+        tk.Button(
+            btns,
+            text="确认并开始下载/刷机",
+            bg=COLOR_CN,
+            fg="#FFFFFF",
+            activebackground=COLOR_CN_HOVER,
+            activeforeground="#FFFFFF",
+            relief="flat",
+            cursor="hand2",
+            font=("Microsoft YaHei UI", 9, "bold"),
+            padx=14,
+            pady=6,
+            command=on_confirm,
+        ).pack(side="right")
+        ttk.Button(btns, text="取消", command=dlg.destroy).pack(side="right", padx=(0, 8))
+
+        dlg.update_idletasks()
+        dw, dh = dlg.winfo_reqwidth(), dlg.winfo_reqheight()
+        rx = self.root.winfo_rootx() + max(20, (self.root.winfo_width() - dw) // 2)
+        ry = self.root.winfo_rooty() + max(20, (self.root.winfo_height() - dh) // 2)
+        dlg.geometry(f"+{rx}+{ry}")
+        entry_m.focus_set()
+        self.root.wait_window(dlg)
+        return result_box["value"]
 
     def _on_one_click_update(self) -> None:
         """场景 2：一键无损系统更新（使用 HOME_CSC 保留应用与数据）。"""
@@ -1269,6 +1494,7 @@ class SamsungU1FlasherApp:
                     need_download=need_download,
                     adb_info=adb_info,
                     is_update_mode=is_update_mode,
+                    target_csc=csc,
                 )
                 for n in safety.notes:
                     self._post_ui(lambda t=n: self._append_log(f"[安全闸通过] {t}"))
