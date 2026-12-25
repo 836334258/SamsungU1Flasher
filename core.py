@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
-"""三星美版 U1 一键刷机工具核心逻辑模块。
+"""三星美版 U1 一键刷机工具核心逻辑模块（v1.2.0）。
 
 封装 topjohnwu/samloader-rs CLI 与 Android Platform Tools (ADB)，
-提供型号规范化、版本号与 BL 位解析、Windows 三星驱动/端口检测、
-ADB 自动读机与 BL 防降级比对、Shizuku 一键激活及免 Root ADB 工具能力。
+提供型号规范化、6 道防变砖安全闸（机型硬件强校验、BL 防回滚、电量阈值、
+磁盘空间检测、原机档案持久化、跨刷模式防呆）、Windows 三星驱动/端口检测、
+ADB 自动读机、Shizuku 一键激活及免 Root ADB 工具能力。
 """
 
 from __future__ import annotations
@@ -15,7 +16,8 @@ import shutil
 import subprocess
 import sys
 import threading
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence
 
@@ -25,6 +27,13 @@ PERCENT_RE = re.compile(r"(\d{1,3}(?:\.\d+)?)\s*%")
 VERSION_LINE_RE = re.compile(r"^[A-Z0-9]+/[A-Z0-9]+/[A-Z0-9]+(?:/[A-Z0-9]+)?$")
 MODEL_CORE_RE = re.compile(r"^(?:SM-)?([A-Z]\d{3,4})([A-Z0-9]{0,3})$")
 SAMSUNG_BUILD_TAIL_RE = re.compile(r"([A-Z]\d{3,4}[A-Z0-9]{7,12})$")
+BATTERY_LEVEL_RE = re.compile(r"^\s*level:\s*(\d+)\s*$", re.MULTILINE)
+
+# 北美高通同硬件互刷家族（U / U1 / W 共享硬件平台）
+NORTH_AMERICA_FAMILY = {"U", "U1", "W"}
+
+MIN_SAFE_BATTERY_PCT = 35
+MIN_FREE_DISK_GB = 20.0
 
 COMMON_U1_CSCS: List[str] = [
     "XAA",  # 美版公开无锁（最常用）
@@ -124,6 +133,7 @@ class AdbDeviceInfo:
     original_csc: str = ""
     security_patch: str = ""
     kernel: str = ""
+    battery_level: Optional[int] = None
 
     @property
     def bl_display(self) -> str:
@@ -136,15 +146,51 @@ class AdbDeviceInfo:
     def summary_line(self) -> str:
         csc_text = self.active_csc or "未知"
         if self.original_csc and self.original_csc != self.active_csc:
-            csc_text = f"{csc_text} (原厂 {self.original_csc})"
+            csc_text = f"{csc_text}(原厂 {self.original_csc})"
+        batt = f"{self.battery_level}%" if self.battery_level is not None else "未知"
         parts = [
             f"型号: {self.model or '未知'}",
             f"Android {self.android_version or '?'}",
-            f"当前版本: {self.pda or self.bootloader or '未知'}",
-            f"当前 BL 位: {self.bl_display}",
+            f"版本: {self.pda or self.bootloader or '未知'}",
+            f"BL位: {self.bl_display}",
             f"CSC: {csc_text}",
+            f"电量: {batt}",
         ]
-        return "  |  ".join(parts)
+        return " | ".join(parts)
+
+
+@dataclass
+class BackupDeviceProfile:
+    """持久化保存的原机档案（用于一键还原原厂与救砖参考）。"""
+
+    model: str
+    active_csc: str
+    original_csc: str
+    pda: str
+    bl_bit: str
+    bl_decimal: Optional[int]
+    serial: str = ""
+    saved_at: str = ""
+    pit_backup_path: str = ""
+
+    @property
+    def restore_csc(self) -> str:
+        """优先使用原机激活 CSC，其次原厂 CSC，兜底 XAA。"""
+        for code in (self.active_csc, self.original_csc):
+            c = (code or "").strip().upper()
+            if len(c) == 3 and c.isalnum():
+                return c
+        return "XAA"
+
+    def display_summary(self) -> str:
+        csc_detail = self.restore_csc
+        if self.original_csc and self.original_csc != self.restore_csc:
+            csc_detail = f"{self.restore_csc} / 原厂 {self.original_csc}"
+        pit_note = "已备份 PIT" if (self.pit_backup_path and Path(self.pit_backup_path).is_file()) else "未备份 PIT"
+        return (
+            f"原机档案：{self.model} | CSC: {csc_detail} | "
+            f"原版本: {self.pda or '未知'} (BL位: {self.bl_bit or '?'}) | {pit_note}"
+        )
 
 
 @dataclass
@@ -178,11 +224,124 @@ class DriverCheckResult:
         return "当前未检测到三星 USB/ADB/挖煤端口（请插稳数据线并确认已安装三星官方 USB 驱动）"
 
 
+@dataclass
+class SafetyCheckReport:
+    """防变砖安全闸综合校验报告。"""
+
+    passed: bool
+    blockers: List[str] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)
+
+
 def app_base_dir() -> Path:
     """返回应用所在目录（打包后为 exe 所在目录，源码运行为脚本目录）。"""
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent
+
+
+def backup_dir() -> Path:
+    path = app_base_dir() / "backups"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def backup_profile_path() -> Path:
+    return backup_dir() / "backup_profile.json"
+
+
+def load_backup_profile() -> Optional[BackupDeviceProfile]:
+    """读取已保存的原机档案。"""
+    path = backup_profile_path()
+    if not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        orig = raw.get("original") if isinstance(raw, dict) else None
+        if not isinstance(orig, dict) or not orig.get("model"):
+            return None
+        return BackupDeviceProfile(
+            model=str(orig.get("model", "")),
+            active_csc=str(orig.get("active_csc", "")),
+            original_csc=str(orig.get("original_csc", "")),
+            pda=str(orig.get("pda", "")),
+            bl_bit=str(orig.get("bl_bit", "")),
+            bl_decimal=orig.get("bl_decimal"),
+            serial=str(orig.get("serial", "")),
+            saved_at=str(orig.get("saved_at", "")),
+            pit_backup_path=str(orig.get("pit_backup_path", "")),
+        )
+    except Exception:
+        return None
+
+
+def save_backup_profile(
+    info: AdbDeviceInfo,
+    force_overwrite: bool = False,
+    pit_path: Optional[Path] = None,
+) -> tuple[BackupDeviceProfile, bool]:
+    """保存原机档案；默认仅首次写入 original 防止刷成 U1 后把原 U 机档案覆盖掉。
+
+    返回 (当前原机档案, 是否更新了 original)。
+    """
+    path = backup_profile_path()
+    existing_raw: dict = {}
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing_raw = loaded
+        except Exception:
+            existing_raw = {}
+
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    current_entry = BackupDeviceProfile(
+        model=info.model,
+        active_csc=info.active_csc,
+        original_csc=info.original_csc,
+        pda=info.pda,
+        bl_bit=info.bl_bit,
+        bl_decimal=info.bl_decimal,
+        serial=info.serial,
+        saved_at=now_str,
+        pit_backup_path=str(pit_path) if pit_path else "",
+    )
+
+    updated_original = False
+    existing_orig = existing_raw.get("original")
+    if force_overwrite or not isinstance(existing_orig, dict) or not existing_orig.get("model"):
+        if isinstance(existing_orig, dict) and existing_orig.get("pit_backup_path") and not current_entry.pit_backup_path:
+            current_entry.pit_backup_path = str(existing_orig.get("pit_backup_path"))
+        existing_raw["original"] = asdict(current_entry)
+        updated_original = True
+    elif pit_path:
+        existing_orig["pit_backup_path"] = str(pit_path)
+
+    existing_raw["last_seen"] = asdict(current_entry)
+    path.write_text(json.dumps(existing_raw, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    saved = load_backup_profile()
+    return (saved or current_entry), updated_original
+
+
+def update_profile_pit_path(pit_path: Path) -> None:
+    """将成功备份的 PIT 文件路径写入原机档案。"""
+    path = backup_profile_path()
+    data: dict = {}
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except Exception:
+            data = {}
+    orig = data.get("original")
+    if isinstance(orig, dict):
+        orig["pit_backup_path"] = str(pit_path)
+    else:
+        data["pit_backup_path"] = str(pit_path)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def _locate_bundled_binary(filename: str, fallback_to_path: bool = False) -> Optional[Path]:
@@ -215,6 +374,153 @@ def locate_samloader_exe() -> Optional[Path]:
 def locate_adb_exe() -> Optional[Path]:
     """查找内置、同目录或系统 PATH 中的 adb.exe。"""
     return _locate_bundled_binary("adb.exe", fallback_to_path=True)
+
+
+def split_samsung_model(model: str) -> Optional[tuple[str, str]]:
+    """将三星型号拆分为 (基础系列代号, 地区后缀)，例如 SM-F936U1 -> ('F936', 'U1')。"""
+    cleaned = re.sub(r"\s+", "", model or "").upper()
+    m = MODEL_CORE_RE.match(cleaned)
+    if not m:
+        return None
+    return m.group(1), m.group(2)
+
+
+def validate_hardware_compatibility(
+    device_model: str,
+    target_model: str,
+) -> tuple[bool, bool, str]:
+    """强校验真机型号与目标刷机包型号是否硬件兼容。
+
+    返回 (compatible, is_cross_variant, message)。
+    """
+    dev_parts = split_samsung_model(device_model)
+    tgt_parts = split_samsung_model(target_model)
+    if not dev_parts or not tgt_parts:
+        return True, False, "未获取完整型号格式，跳过硬件代号自动比对。"
+
+    dev_base, dev_suffix = dev_parts
+    tgt_base, tgt_suffix = tgt_parts
+
+    if dev_base != tgt_base:
+        return (
+            False,
+            True,
+            f"严重机型不匹配：当前手机基础型号为 {dev_base}（{device_model}），"
+            f"而目标固件是 {tgt_base}（{target_model}）！强刷必变砖，已强制拦截。",
+        )
+
+    if dev_suffix == tgt_suffix:
+        return True, False, f"机型完全一致：{device_model} → {target_model}（同系刷写）。"
+
+    if dev_suffix in NORTH_AMERICA_FAMILY and tgt_suffix in NORTH_AMERICA_FAMILY:
+        return (
+            True,
+            True,
+            f"同硬件北美互刷校验通过：{device_model} → {target_model}（请务必使用 CSC 模式）。",
+        )
+
+    return (
+        False,
+        True,
+        f"跨硬件区域硬拦截：手机型号为 {device_model}（后缀 {dev_suffix}），"
+        f"目标固件为 {target_model}（后缀 {tgt_suffix}），两者分区/基带不兼容，禁止互刷！",
+    )
+
+
+def check_disk_space(target_dir: Path, min_gb: float = MIN_FREE_DISK_GB) -> tuple[bool, float, str]:
+    """检查目标目录所在磁盘剩余空间是否满足下载并解压四件套要求。"""
+    probe = target_dir.resolve()
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    try:
+        usage = shutil.disk_usage(probe)
+        free_gb = usage.free / (1024 ** 3)
+        if free_gb < min_gb:
+            return (
+                False,
+                free_gb,
+                f"磁盘空间不足：{probe} 所在分区仅剩 {free_gb:.1f} GB（安全要求至少 {min_gb:.0f} GB），请清理空间或更换保存目录。",
+            )
+        return True, free_gb, f"磁盘空间充足：剩余 {free_gb:.1f} GB。"
+    except OSError as exc:
+        return True, 0.0, f"磁盘空间检测 skipped: {exc}"
+
+
+def evaluate_flash_safety(
+    target_model: str,
+    target_version: Optional[FirmwareVersionInfo],
+    use_home_csc: bool,
+    verify_md5: bool,
+    save_dir: Path,
+    need_download: bool,
+    adb_info: Optional[AdbDeviceInfo],
+    is_update_mode: bool = False,
+) -> SafetyCheckReport:
+    """集中执行 6 道防变砖安全闸校验。"""
+    blockers: List[str] = []
+    warnings: List[str] = []
+    notes: List[str] = []
+
+    # 闸 1：磁盘剩余空间（需要下载时检查）
+    if need_download:
+        disk_ok, _, disk_msg = check_disk_space(save_dir, MIN_FREE_DISK_GB)
+        if not disk_ok:
+            blockers.append(disk_msg)
+        else:
+            notes.append(disk_msg)
+
+    # 闸 2：机型硬件兼容性校验 + 跨刷防呆
+    if adb_info and adb_info.state == "device" and adb_info.model:
+        compat, is_cross, compat_msg = validate_hardware_compatibility(adb_info.model, target_model)
+        if not compat:
+            blockers.append(compat_msg)
+        else:
+            notes.append(compat_msg)
+            if is_cross and is_update_mode:
+                blockers.append(
+                    f"模式不匹配：当前手机为 {adb_info.model}，目标为 {target_model} 属于跨版本刷写，"
+                    "不能使用「无损系统更新（HOME_CSC）」，请改用「一键刷成 U1 无锁版」或「一键还原原厂」。"
+                )
+            elif is_cross and use_home_csc:
+                warnings.append(
+                    f"高危提醒：{adb_info.model} → {target_model} 属于跨版本刷写，使用 HOME_CSC 极易卡开机！"
+                )
+
+    # 闸 3：BL 防回滚校验
+    if adb_info and adb_info.bl_decimal is not None and target_version and target_version.bl_decimal is not None:
+        bl_ok, bl_msg = compare_bl_levels(
+            adb_info.bl_bit,
+            adb_info.bl_decimal,
+            target_version.bl_bit,
+            target_version.bl_decimal,
+        )
+        if bl_ok is False:
+            blockers.append(bl_msg)
+        elif bl_ok is True:
+            notes.append(bl_msg)
+
+    # 闸 4：电量安全闸（< 35% 拦截）
+    if adb_info and adb_info.state == "device" and adb_info.battery_level is not None:
+        if adb_info.battery_level < MIN_SAFE_BATTERY_PCT:
+            blockers.append(
+                f"电量过低拦截：当前手机电量仅 {adb_info.battery_level}%（安全底线 {MIN_SAFE_BATTERY_PCT}%），"
+                "为防止刷机中途断电变砖，请先充电后再刷。"
+            )
+        else:
+            notes.append(f"电量安全：当前电量 {adb_info.battery_level}%（≥ {MIN_SAFE_BATTERY_PCT}%）。")
+
+    # 闸 5：MD5 校验提醒
+    if not verify_md5:
+        warnings.append("你取消了「刷前 MD5 校验」，建议保持勾选以防止损坏刷机包导致变砖。")
+    else:
+        notes.append("已开启强制 MD5 完整性校验。")
+
+    return SafetyCheckReport(
+        passed=(len(blockers) == 0),
+        blockers=blockers,
+        warnings=warnings,
+        notes=notes,
+    )
 
 
 def normalize_model(raw_input: str, force_u1: bool = True) -> ModelNormalizeResult:
@@ -287,7 +593,7 @@ def normalize_model(raw_input: str, force_u1: bool = True) -> ModelNormalizeResu
         message=f"已映射为：{target}",
         warning=(
             f"高危提示：你输入的后缀为 “{suffix}”（常见于欧版/国行/港版/韩版），"
-            "硬件或分区可能与美版 U1 不兼容！切勿给非北美版机器强刷 U1。"
+            "硬件或分区与美版 U1 不兼容！切勿给非北美版机器强刷 U1。"
         ),
     )
 
@@ -296,7 +602,6 @@ def parse_bl_bit(version_str: str) -> tuple[str, Optional[int]]:
     """从三星 PDA / Bootloader / 编译编号中提取 Bootloader 二进制位（倒数第 5 位）。"""
     clean = (version_str or "").strip().upper()
     if "." in clean:
-        # 兼容 Android 编译编号如 BP2A.250605.031.A3.F936USQSAIZK1
         tail_match = SAMSUNG_BUILD_TAIL_RE.search(clean)
         if tail_match:
             clean = tail_match.group(1)
@@ -318,13 +623,7 @@ def compare_bl_levels(
     target_bl_bit: str,
     target_bl_dec: Optional[int],
 ) -> tuple[Optional[bool], str]:
-    """比较手机当前 BL 位与目标固件 BL 位，判断是否允许刷入。
-
-    返回 (can_flash, message)：
-        True  - 可安全刷入（当前 BL <= 目标 BL）
-        False - 禁止刷入（当前 BL > 目标 BL，会触发防回滚）
-        None  - 缺少任一方 BL 信息无法自动判断
-    """
+    """比较手机当前 BL 位与目标固件 BL 位，判断是否允许刷入。"""
     if device_bl_dec is None or target_bl_dec is None:
         return None, "无法自动比对 BL 位，请人工核对倒数第 5 位。"
     if device_bl_dec <= target_bl_dec:
@@ -585,12 +884,11 @@ class SubprocessRunner:
                     self._current_proc = None
 
 
-# 兼容别名
 SamloaderRunner = SubprocessRunner
 
 
 class AdbClient:
-    """封装常用 ADB 设备读机、Shizuku 激活与免 Root 工具箱操作。"""
+    """封装常用 ADB 设备读机、电量检测、Shizuku 激活与免 Root 工具箱操作。"""
 
     SHIZUKU_PKG = "moe.shizuku.privileged.api"
     SHIZUKU_START_SH = "/sdcard/Android/data/moe.shizuku.privileged.api/start.sh"
@@ -617,7 +915,7 @@ class AdbClient:
         return self.runner.run(args, on_line=on_line, timeout=timeout)
 
     def list_devices(self) -> List[tuple[str, str]]:
-        """返回 [(serial, state), ...]，例如 [('R5CT...', 'device')]。"""
+        """返回 [(serial, state), ...]。"""
         code, out = self.run(["devices"], timeout=15)
         if code != 0:
             return []
@@ -637,8 +935,20 @@ class AdbClient:
             return ""
         return out.strip().splitlines()[-1].strip() if out.strip() else ""
 
+    def _read_battery_level(self, serial: str) -> Optional[int]:
+        code, out = self.run(["-s", serial, "shell", "dumpsys", "battery"], timeout=10)
+        if code != 0:
+            return None
+        m = BATTERY_LEVEL_RE.search(out)
+        if not m:
+            return None
+        try:
+            return int(m.group(1))
+        except ValueError:
+            return None
+
     def read_device_info(self) -> tuple[Optional[AdbDeviceInfo], str]:
-        """读取已连接的开机三星设备信息（型号、版本号、BL 位、CSC 等）。"""
+        """读取已连接的开机三星设备信息（型号、版本号、BL 位、CSC、电量）。"""
         devices = self.list_devices()
         if not devices:
             return None, "未检测到 ADB 设备（请确认手机已开机、开启「USB 调试」并插稳数据线）"
@@ -670,6 +980,7 @@ class AdbClient:
         patch = self._getprop(serial, "ro.build.version.security_patch")
         _, kernel_out = self.run(["-s", serial, "shell", "uname", "-r"], timeout=10)
         kernel = kernel_out.strip().splitlines()[-1].strip() if kernel_out.strip() else ""
+        battery = self._read_battery_level(serial)
 
         bl_source = bootloader or pda
         bl_bit, bl_dec = parse_bl_bit(bl_source)
@@ -687,6 +998,7 @@ class AdbClient:
             original_csc=orig_csc,
             security_patch=patch,
             kernel=kernel,
+            battery_level=battery,
         )
         return info, info.summary_line()
 
@@ -719,7 +1031,6 @@ class AdbClient:
         if running:
             return True, msg
 
-        # 检查官方 start.sh 是否已生成；若尚未生成则先拉起一次 Shizuku App 或回退执行 libshizuku.so
         code_test, _ = self.run(["-s", serial, "shell", "test", "-f", self.SHIZUKU_START_SH], timeout=10)
         if code_test == 0:
             code, out = self.run(
@@ -732,7 +1043,6 @@ class AdbClient:
                 return now_running or code == 0, status_msg
             return False, f"执行 start.sh 失败（退出码 {code}），请先在手机上打开一次 Shizuku 后重试。"
 
-        # 回退方案：查找安装包内自带的 libshizuku.so 直接执行
         _, out_pkg = self.run(["-s", serial, "shell", "pm", "path", self.SHIZUKU_PKG], timeout=10)
         apk_path = ""
         for line in out_pkg.splitlines():

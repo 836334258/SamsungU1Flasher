@@ -1,6 +1,7 @@
 .venv/
 build/
 firmware/
+backups/
 __pycache__/
 *.pyc
 *.spec
