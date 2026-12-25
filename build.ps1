@@ -59,8 +59,14 @@ if (-not (Test-Path $VenvPyInstaller)) {
     & (Join-Path $VenvDir 'Scripts\pip.exe') install --upgrade pyinstaller
 }
 
-# 4. 打包为单文件 GUI exe（同时内置 samloader.exe + adb.exe + DLL）
-Write-Host '开始打包单文件 SamsungU1Flasher.exe（内置 samloader + ADB）...' -ForegroundColor Green
+# 4. 打包为单文件 GUI exe（同时内置 samloader.exe + adb.exe + DLL + 应用图标）
+$IconFile = Join-Path $Root 'assets\app.ico'
+$ExtraArgs = @()
+if (Test-Path $IconFile) {
+    $ExtraArgs += @('--icon', $IconFile, '--add-data', "$IconFile;assets")
+}
+
+Write-Host '开始打包单文件 SamsungU1Flasher.exe（内置 samloader + ADB + 专属图标）...' -ForegroundColor Green
 & $VenvPyInstaller `
     --noconfirm `
     --clean `
@@ -71,6 +77,7 @@ Write-Host '开始打包单文件 SamsungU1Flasher.exe（内置 samloader + ADB�
     --add-binary "$(Join-Path $BinDir 'adb.exe');bin" `
     --add-binary "$(Join-Path $BinDir 'AdbWinApi.dll');bin" `
     --add-binary "$(Join-Path $BinDir 'AdbWinUsbApi.dll');bin" `
+    @ExtraArgs `
     (Join-Path $Root 'app.py')
 
 $OutputExe = Join-Path $Root 'dist\SamsungU1Flasher.exe'

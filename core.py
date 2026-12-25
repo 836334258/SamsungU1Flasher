@@ -34,17 +34,118 @@ NORTH_AMERICA_FAMILY = {"U", "U1", "W"}
 
 MIN_SAFE_BATTERY_PCT = 35
 MIN_FREE_DISK_GB = 20.0
+SAMSUNG_USB_DRIVER_URL = "https://developer.samsung.com/android-usb-driver"
+
+CSC_PRESETS: List[str] = [
+    "XAA (美版公开无锁)",
+    "TMB (美版 T-Mobile)",
+    "ATT (美版 AT&T)",
+    "VZW (美版 Verizon)",
+    "CHA (美版 Spectrum)",
+    "XAC (加版公开无锁)",
+    "CHC (国行公开版)",
+    "TGY (港版)",
+    "BRI (台版)",
+    "EUX (欧版通用)",
+    "KOO (韩版无锁)",
+]
 
 COMMON_U1_CSCS: List[str] = [
-    "XAA",  # 美版公开无锁（最常用）
-    "TMB",  # T-Mobile
-    "ATT",  # AT&T
-    "VZW",  # Verizon
-    "CHA",  # Spectrum Mobile
-    "XAR",  # Cellular South
-    "AIO",  # Cricket
-    "TMK",  # MetroPCS
+    "XAA",
+    "TMB",
+    "ATT",
+    "VZW",
+    "CHA",
+    "XAR",
+    "AIO",
+    "TMK",
 ]
+
+
+def extract_csc_code(raw: str) -> str:
+    """从用户输入或带中文注释的下拉项（如 'XAA (美版公开无锁)'）中提取 3 位 CSC 代码。"""
+    cleaned = (raw or "").strip().upper()
+    if not cleaned:
+        return ""
+    token = re.split(r"[\s(\[（\-]+", cleaned, maxsplit=1)[0]
+    return token
+
+
+def logs_dir() -> Path:
+    """返回本地日志持久化目录。"""
+    path = app_base_dir() / "logs"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+class DailyFileLogger:
+    """将运行日志按天自动追加持久化到 logs/flasher_YYYYMMDD.log。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+
+    def current_log_file(self) -> Path:
+        day = datetime.now().strftime("%Y%m%d")
+        return logs_dir() / f"flasher_{day}.log"
+
+    def write_line(self, text: str) -> None:
+        ts = datetime.now().strftime("%H:%M:%S")
+        line = f"[{ts}] {text}\n"
+        with self._lock:
+            try:
+                with self.current_log_file().open("a", encoding="utf-8") as fp:
+                    fp.write(line)
+            except OSError:
+                pass
+
+
+def calculate_dir_size_bytes(folder: Path) -> int:
+    """递归计算目录总字节数。"""
+    if not folder.exists() or not folder.is_dir():
+        return 0
+    total = 0
+    for root_str, _, files in os.walk(folder):
+        for name in files:
+            try:
+                total += (Path(root_str) / name).stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def format_bytes(num_bytes: int) -> str:
+    """将字节数格式化为易读单位。"""
+    if num_bytes <= 0:
+        return "0 MB"
+    gb = num_bytes / (1024 ** 3)
+    if gb >= 0.1:
+        return f"{gb:.2f} GB"
+    mb = num_bytes / (1024 ** 2)
+    return f"{mb:.1f} MB"
+
+
+def clear_firmware_cache(folder: Path) -> tuple[int, int]:
+    """安全清空固件缓存目录内容，绝不触碰磁盘根目录或 backups 目录。
+
+    返回 (删除的条目数, 释放的字节数)。
+    """
+    resolved = folder.resolve()
+    if resolved == resolved.parent or resolved == app_base_dir().resolve():
+        raise ValueError("拒绝清理危险目录（不能为磁盘根目录或程序根目录）")
+    if resolved == backup_dir().resolve():
+        raise ValueError("拒绝清理原机档案备份目录 backups")
+    if not resolved.exists() or not resolved.is_dir():
+        return 0, 0
+
+    freed = calculate_dir_size_bytes(resolved)
+    removed = 0
+    for child in list(resolved.iterdir()):
+        if child.is_dir():
+            shutil.rmtree(child, ignore_errors=False)
+        else:
+            child.unlink()
+        removed += 1
+    return removed, freed
 
 
 @dataclass
@@ -374,6 +475,19 @@ def locate_samloader_exe() -> Optional[Path]:
 def locate_adb_exe() -> Optional[Path]:
     """查找内置、同目录或系统 PATH 中的 adb.exe。"""
     return _locate_bundled_binary("adb.exe", fallback_to_path=True)
+
+
+def locate_app_icon() -> Optional[Path]:
+    """查找内置或同目录下的 assets/app.ico 图标文件。"""
+    candidates: List[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "assets" / "app.ico")
+    candidates.append(app_base_dir() / "assets" / "app.ico")
+    for c in candidates:
+        if c.is_file():
+            return c
+    return None
 
 
 def split_samsung_model(model: str) -> Optional[tuple[str, str]]:

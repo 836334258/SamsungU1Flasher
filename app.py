@@ -9,28 +9,37 @@ import queue
 import shlex
 import threading
 import tkinter as tk
+import webbrowser
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from typing import Callable, List, Optional
 
 from core import (
-    COMMON_U1_CSCS,
+    CSC_PRESETS,
+    SAMSUNG_USB_DRIVER_URL,
     AdbClient,
     AdbDeviceInfo,
     BackupDeviceProfile,
+    DailyFileLogger,
     FirmwareFiles,
     FirmwareVersionInfo,
     SamloaderRunner,
     app_base_dir,
     backup_dir,
+    calculate_dir_size_bytes,
+    clear_firmware_cache,
     compare_bl_levels,
     evaluate_flash_safety,
+    extract_csc_code,
     find_firmware_files,
+    format_bytes,
     inspect_windows_samsung_drivers,
     load_backup_profile,
     locate_adb_exe,
+    locate_app_icon,
     locate_samloader_exe,
+    logs_dir,
     normalize_model,
     parse_detect_json,
     parse_firmware_versions,
@@ -41,7 +50,7 @@ from core import (
 
 
 APP_TITLE = "三星美版 U1 一键刷机、无损更新与救砖工具 (SamsungU1Flasher)"
-APP_VERSION = "v1.2.0"
+APP_VERSION = "v1.3.0"
 
 COLOR_BG = "#F3F6FA"
 COLOR_CARD = "#FFFFFF"
@@ -83,11 +92,18 @@ class SamsungU1FlasherApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title(f"{APP_TITLE} {APP_VERSION}")
-        self.root.geometry("1020x850")
-        self.root.minsize(930, 740)
+        self.root.geometry("1020x860")
+        self.root.minsize(930, 750)
         self.root.configure(bg=COLOR_BG)
+        icon_path = locate_app_icon()
+        if icon_path:
+            try:
+                self.root.iconbitmap(str(icon_path))
+            except Exception:
+                pass
 
         self.ui_queue: queue.Queue[Callable[[], None]] = queue.Queue()
+        self.file_logger = DailyFileLogger()
         self.samloader_exe = locate_samloader_exe()
         self.adb_exe = locate_adb_exe()
         self.runner = SamloaderRunner(self.samloader_exe) if self.samloader_exe else None
@@ -103,7 +119,7 @@ class SamsungU1FlasherApp:
         # 表单变量
         self.var_model_input = tk.StringVar(value=self.backup_profile.model if self.backup_profile else "SM-F936U")
         self.var_auto_u1 = tk.BooleanVar(value=True)
-        self.var_csc = tk.StringVar(value="XAA")
+        self.var_csc = tk.StringVar(value=CSC_PRESETS[0])
         self.var_list_all = tk.BooleanVar(value=False)
         self.var_selected_version = tk.StringVar(value="")
         self.var_csc_mode = tk.StringVar(value="csc")  # csc | home_csc（用于仅下载/本地直刷）
@@ -113,6 +129,7 @@ class SamsungU1FlasherApp:
         self.var_usb_backend = tk.StringVar(value="vcom")
         self.var_threads = tk.StringVar(value="8")
         self.var_save_root = tk.StringVar(value=str(app_base_dir() / "firmware"))
+        self.var_cache_size = tk.StringVar(value="缓存：计算中...")
         self.var_status = tk.StringVar(value="就绪：建议先点「一键全面检测」自动保存原机档案，再一键刷入 U1")
         self.var_device_badge = tk.StringVar(value="设备状态：未检测")
 
@@ -123,7 +140,7 @@ class SamsungU1FlasherApp:
 
         # 免 Root & 改 CSC 工具箱变量
         self.var_shizuku_status = tk.StringVar(value="Shizuku 状态：尚未检测（需先在手机安装 Shizuku App 并打开 USB 调试）")
-        self.var_change_csc_code = tk.StringVar(value="XAA")
+        self.var_change_csc_code = tk.StringVar(value=CSC_PRESETS[0])
         self.var_pkg_name = tk.StringVar(value="")
         self.var_custom_adb = tk.StringVar(value="getprop ro.csc.sales_code")
 
@@ -133,6 +150,7 @@ class SamsungU1FlasherApp:
         self._build_ui()
         self._bind_events()
         self._refresh_backup_label()
+        self._refresh_cache_size_async()
         self._update_model_preview()
         self._check_kernels_on_start()
 
@@ -255,7 +273,8 @@ class SamsungU1FlasherApp:
             style="CardMuted.TLabel",
         ).pack(side="left")
         ttk.Button(log_tools, text="清空日志", command=self._clear_log).pack(side="right", padx=(4, 0))
-        ttk.Button(log_tools, text="复制日志", command=self._copy_log).pack(side="right")
+        ttk.Button(log_tools, text="复制日志", command=self._copy_log).pack(side="right", padx=(4, 0))
+        ttk.Button(log_tools, text="打开日志目录", command=self._on_open_logs_dir).pack(side="right")
 
         log_wrap = tk.Frame(log_card, bg=COLOR_LOG_BG)
         log_wrap.pack(fill="both", expand=True)
@@ -301,7 +320,8 @@ class SamsungU1FlasherApp:
         ).pack(side="left", padx=(0, 6))
         self._register(
             ttk.Button(conn_btns, text="更新原机档案", command=self._on_force_save_profile)
-        ).pack(side="left")
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(conn_btns, text="三星 USB 驱动", command=self._on_open_driver_page).pack(side="right")
 
         tk.Label(card_conn, textvariable=self.var_driver_summary, bg=COLOR_CARD, fg=COLOR_MUTED, font=("Microsoft YaHei UI", 8), anchor="w").pack(fill="x")
         tk.Label(card_conn, textvariable=self.var_adb_summary, bg=COLOR_CARD, fg=COLOR_TEXT, font=("Consolas", 9), anchor="w").pack(fill="x", pady=(1, 0))
@@ -327,7 +347,7 @@ class SamsungU1FlasherApp:
         self._register(self.entry_model).pack(side="left", padx=(4, 10))
 
         ttk.Label(row1, text="区域 CSC：", style="Card.TLabel").pack(side="left")
-        self.combo_csc = ttk.Combobox(row1, textvariable=self.var_csc, values=COMMON_U1_CSCS, width=7, font=("Consolas", 10))
+        self.combo_csc = ttk.Combobox(row1, textvariable=self.var_csc, values=CSC_PRESETS, width=18, font=("Microsoft YaHei UI", 9))
         self._register(self.combo_csc).pack(side="left", padx=(4, 10))
 
         ttk.Checkbutton(
@@ -435,9 +455,11 @@ class SamsungU1FlasherApp:
         row_dir = ttk.Frame(card_act, style="Card.TFrame")
         row_dir.pack(fill="x", pady=(2, 0))
         ttk.Label(row_dir, text="固件目录：", style="Card.TLabel").pack(side="left")
-        ttk.Entry(row_dir, textvariable=self.var_save_root, font=("Consolas", 8)).pack(side="left", fill="x", expand=True, padx=(4, 6))
+        ttk.Entry(row_dir, textvariable=self.var_save_root, font=("Consolas", 8)).pack(side="left", fill="x", expand=True, padx=(4, 4))
+        ttk.Label(row_dir, textvariable=self.var_cache_size, style="CardMuted.TLabel").pack(side="left", padx=(2, 6))
         ttk.Button(row_dir, text="浏览", width=5, command=self._on_browse_dir).pack(side="left", padx=(0, 3))
-        ttk.Button(row_dir, text="打开", width=5, command=self._on_open_dir).pack(side="left", padx=(0, 8))
+        ttk.Button(row_dir, text="打开", width=5, command=self._on_open_dir).pack(side="left", padx=(0, 3))
+        self._register(ttk.Button(row_dir, text="清理缓存", width=8, command=self._on_clear_cache)).pack(side="left", padx=(0, 8))
         self._register(ttk.Button(row_dir, text="仅下载并校验固件", command=self._on_download_only)).pack(side="left", padx=(0, 6))
         self._register(ttk.Button(row_dir, text="本地目录直接刷机", command=self._on_flash_local)).pack(side="left")
 
@@ -491,7 +513,7 @@ class SamsungU1FlasherApp:
         row_csc.pack(fill="x", pady=(5, 2))
         ttk.Label(row_csc, text="目标 3 位 CSC：", style="Card.TLabel").pack(side="left")
         self._register(
-            ttk.Combobox(row_csc, textvariable=self.var_change_csc_code, values=COMMON_U1_CSCS, width=8, font=("Consolas", 10))
+            ttk.Combobox(row_csc, textvariable=self.var_change_csc_code, values=CSC_PRESETS, width=18, font=("Microsoft YaHei UI", 9))
         ).pack(side="left", padx=(4, 8))
         self._register(ttk.Button(row_csc, text="写入 CSC 销售码 (需进挖煤)", command=self._on_change_csc)).pack(side="left", padx=(0, 10))
         ttk.Label(
@@ -563,7 +585,7 @@ class SamsungU1FlasherApp:
 
     def _update_model_preview(self) -> None:
         res = normalize_model(self.var_model_input.get(), force_u1=self.var_auto_u1.get())
-        csc = self.var_csc.get().strip().upper() or "XAA"
+        csc = extract_csc_code(self.var_csc.get()) or "XAA"
         if res.valid:
             self.lbl_model_preview.configure(text=f"→ {res.target_model} ({csc})", fg=COLOR_SUCCESS)
         else:
@@ -606,9 +628,9 @@ class SamsungU1FlasherApp:
         if not res.valid:
             messagebox.showwarning("型号无效", res.message)
             return None
-        csc = self.var_csc.get().strip().upper()
+        csc = extract_csc_code(self.var_csc.get())
         if len(csc) != 3 or not csc.isalnum():
-            messagebox.showwarning("区域代码无效", "请输入 3 位三星 CSC 区域代码，例如美版公开无锁为 XAA。")
+            messagebox.showwarning("区域代码无效", "请选择或输入 3 位三星 CSC 区域代码，例如美版公开无锁为 XAA。")
             return None
         if res.warning:
             ok = messagebox.askyesno("跨区域型号确认", f"{res.warning}\n\n确定仍要以 {res.target_model} ({csc}) 继续吗？")
@@ -626,12 +648,53 @@ class SamsungU1FlasherApp:
         chosen = filedialog.askdirectory(initialdir=self.var_save_root.get() or str(app_base_dir()))
         if chosen:
             self.var_save_root.set(chosen)
+            self._refresh_cache_size_async()
 
     def _on_open_dir(self) -> None:
         path = Path(self.var_save_root.get().strip() or str(app_base_dir() / "firmware"))
         path.mkdir(parents=True, exist_ok=True)
         if os.name == "nt":
             os.startfile(str(path))
+
+    def _on_open_logs_dir(self) -> None:
+        path = logs_dir()
+        if os.name == "nt":
+            os.startfile(str(path))
+
+    def _on_open_driver_page(self) -> None:
+        webbrowser.open(SAMSUNG_USB_DRIVER_URL)
+        self._append_log(f"已打开三星官方 USB 驱动下载页：{SAMSUNG_USB_DRIVER_URL}")
+
+    def _refresh_cache_size_async(self) -> None:
+        target = Path(self.var_save_root.get().strip() or str(app_base_dir() / "firmware"))
+
+        def calc() -> None:
+            size = calculate_dir_size_bytes(target)
+            label = f"缓存：{format_bytes(size)}"
+            self._post_ui(lambda s=label: self.var_cache_size.set(s))
+
+        threading.Thread(target=calc, daemon=True).start()
+
+    def _on_clear_cache(self) -> None:
+        target = Path(self.var_save_root.get().strip() or str(app_base_dir() / "firmware"))
+        size = calculate_dir_size_bytes(target)
+        if size <= 0 and (not target.exists() or not any(target.iterdir())):
+            messagebox.showinfo("缓存为空", f"当前固件目录暂无可清理文件：\n{target}")
+            return
+        if not messagebox.askyesno(
+            "确认清理固件缓存",
+            f"将删除以下目录内所有已下载的固件缓存（约 {format_bytes(size)}）：\n{target}\n\n"
+            "注意：不会影响 backups 目录中的原机档案和 PIT 备份。\n确定清理吗？",
+            icon="warning",
+        ):
+            return
+        try:
+            removed, freed = clear_firmware_cache(target)
+            self._append_log(f"已清理固件缓存：删除 {removed} 项，释放 {format_bytes(freed)}")
+            self.var_status.set(f"固件缓存已清理，释放 {format_bytes(freed)}")
+            self._refresh_cache_size_async()
+        except Exception as exc:
+            messagebox.showerror("清理失败", str(exc))
 
     def _clear_log(self) -> None:
         self.txt_log.configure(state="normal")
@@ -653,6 +716,8 @@ class SamsungU1FlasherApp:
         self.txt_log.see("end")
         self.txt_log.configure(state="disabled")
         self._last_line_was_cr = replace_last
+        if not replace_last:
+            self.file_logger.write_line(text)
 
     def _post_ui(self, fn: Callable[[], None]) -> None:
         self.ui_queue.put(fn)
@@ -1007,10 +1072,9 @@ class SamsungU1FlasherApp:
 
     def _on_one_click_update(self) -> None:
         """场景 2：一键无损系统更新（使用 HOME_CSC 保留应用与数据）。"""
-        # 如果已连接 ADB，默认直接给当前同型号做无损更新（比如当前已是 SM-F936U1 就更新 SM-F936U1）
         if self.connected_adb_info and self.connected_adb_info.model:
             model = self.connected_adb_info.model
-            csc = self.var_csc.get().strip().upper() or self.connected_adb_info.active_csc or "XAA"
+            csc = extract_csc_code(self.var_csc.get()) or self.connected_adb_info.active_csc or "XAA"
         else:
             target = self._get_validated_target()
             if not target:
@@ -1235,6 +1299,7 @@ class SamsungU1FlasherApp:
                     if code != 0:
                         self._post_ui(lambda: self.var_status.set("固件下载或解压失败，请查看日志（支持断点续传）"))
                         return
+                    self._post_ui(self._refresh_cache_size_async)
                     fw_files = find_firmware_files(out_dir, use_home_csc)
                 else:
                     self._post_ui(lambda: self._append_log(f"检测到本地已有完整四件套，直接复用：{out_dir}"))
@@ -1282,6 +1347,11 @@ class SamsungU1FlasherApp:
                     self._post_ui(lambda: self.var_status.set("正在通过 ADB 自动重启手机进入挖煤模式..."))
                     self._run_adb(["-s", adb_info.serial, "reboot", "download"], timeout=20)
                 else:
+                    unverified_warn = list(safety.warnings)
+                    if not adb_info:
+                        unverified_warn.append(
+                            "当前未通过开机 ADB 读机，无法自动核验手机电量与 BL 位（救砖可忽略；正常开机状态建议先点「ADB 读机并存档」）。"
+                        )
                     confirmed = self._confirm_flash_from_worker(
                         mode_title=mode_title,
                         model=model,
@@ -1291,7 +1361,7 @@ class SamsungU1FlasherApp:
                         use_home_csc=use_home_csc,
                         backend=backend,
                         safety_notes=safety.notes,
-                        safety_warnings=safety.warnings,
+                        safety_warnings=unverified_warn,
                         auto_adb_reboot_hint=False,
                     )
                     if not confirmed:
@@ -1448,8 +1518,40 @@ class SamsungU1FlasherApp:
             flash_args.append("--no-reboot")
 
         self.flashing_now = True
-        code, _ = self._run_samloader(flash_args, track_progress=True)
-        self.flashing_now = False
+        got_flash_activity = threading.Event()
+
+        def on_wait_timeout() -> None:
+            if not got_flash_activity.is_set() and self.flashing_now:
+                self._post_ui(
+                    lambda: self._append_log(
+                        "[等待挖煤超过 20 秒排查提示] 仍未检测到挖煤设备！请依次检查：\n"
+                        "  1. 手机屏幕是否已进入蓝绿色 Download Mode 界面；\n"
+                        "  2. 尝试换主板后置 USB 口或更换原装数据线；\n"
+                        "  3. 点击顶部「三星 USB 驱动」安装官方驱动，或停止后切换 USB 后端（vcom ↔ nusb）重试。"
+                    )
+                )
+
+        watchdog = threading.Timer(20.0, on_wait_timeout)
+        watchdog.daemon = True
+        watchdog.start()
+
+        try:
+            assert self.runner is not None
+            self._post_ui(lambda: self._append_log(f"> samloader {' '.join(flash_args)}"))
+
+            def on_flash_line(line: str, is_cr: bool) -> None:
+                if "waiting" not in line.lower():
+                    got_flash_activity.set()
+                self._post_ui(lambda l=line, cr=is_cr: self._append_log(l, replace_last=cr))
+
+            code, _ = self.runner.run(
+                flash_args,
+                on_line=on_flash_line,
+                on_progress=lambda pct: (got_flash_activity.set(), self._post_ui(lambda p=pct: self._set_progress(p))),
+            )
+        finally:
+            watchdog.cancel()
+            self.flashing_now = False
 
         if self._check_cancelled():
             return
@@ -1478,9 +1580,9 @@ class SamsungU1FlasherApp:
     def _on_change_csc(self) -> None:
         if not self.runner:
             return
-        code_str = self.var_change_csc_code.get().strip().upper()
+        code_str = extract_csc_code(self.var_change_csc_code.get())
         if len(code_str) != 3 or not code_str.isalnum():
-            messagebox.showwarning("CSC 代码无效", "请输入 3 位三星 CSC 代码，例如 XAA、TMB、VZW、ATT。")
+            messagebox.showwarning("CSC 代码无效", "请选择或输入 3 位三星 CSC 代码，例如 XAA、TMB、VZW、ATT。")
             return
         if not messagebox.askyesno(
             "修改 CSC 销售码确认",
