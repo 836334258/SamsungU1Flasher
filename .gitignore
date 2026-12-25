@@ -4,4 +4,8 @@ firmware/
 __pycache__/
 *.pyc
 *.spec
+device_snapshot_*.txt
 bin/samloader.exe
+bin/adb.exe
+bin/AdbWinApi.dll
+bin/AdbWinUsbApi.dll

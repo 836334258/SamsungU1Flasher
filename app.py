@@ -1,25 +1,38 @@
 # -*- coding: utf-8 -*-
-"""三星美版 U1 一键刷机工具（Windows GUI）。"""
+"""三星美版 U1 一键刷机工具（Windows GUI v1.1.0）。
+
+包含两大功能模块：
+1. U1 刷机与连接检测：Windows 三星驱动检测、ADB 自动读机与 BL 防降级比对、
+   U → U1 固件查询、流式下载校验与一键挖煤线刷。
+2. 免 Root 工具箱：一键激活 Shizuku 服务、安全停用/恢复软件、CSC 详情、
+   动画提速、APK 安装、无线 ADB 及自定义 ADB Shell。
+"""
 
 from __future__ import annotations
 
 import ctypes
 import os
 import queue
-import sys
+import shlex
 import threading
 import tkinter as tk
+from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Callable, List, Optional
 
 from core import (
     COMMON_U1_CSCS,
+    AdbClient,
+    AdbDeviceInfo,
     FirmwareFiles,
     FirmwareVersionInfo,
     SamloaderRunner,
     app_base_dir,
+    compare_bl_levels,
     find_firmware_files,
+    inspect_windows_samsung_drivers,
+    locate_adb_exe,
     locate_samloader_exe,
     normalize_model,
     parse_detect_json,
@@ -27,8 +40,8 @@ from core import (
 )
 
 
-APP_TITLE = "三星美版 U1 一键刷机工具 (SamsungU1Flasher)"
-APP_VERSION = "v1.0.0"
+APP_TITLE = "三星美版 U1 一键刷机与免 Root 工具箱 (SamsungU1Flasher)"
+APP_VERSION = "v1.1.0"
 
 COLOR_BG = "#F3F6FA"
 COLOR_CARD = "#FFFFFF"
@@ -36,9 +49,11 @@ COLOR_BORDER = "#DCE3EE"
 COLOR_PRIMARY = "#1428A0"
 COLOR_PRIMARY_HOVER = "#1E3AC8"
 COLOR_SUCCESS = "#0F766E"
+COLOR_SUCCESS_BG = "#ECFDF5"
 COLOR_WARN_BG = "#FFF7ED"
 COLOR_WARN_FG = "#9A3412"
 COLOR_DANGER = "#B91C1C"
+COLOR_DANGER_BG = "#FEF2F2"
 COLOR_TEXT = "#0F172A"
 COLOR_MUTED = "#475569"
 COLOR_LOG_BG = "#0F172A"
@@ -64,17 +79,20 @@ class SamsungU1FlasherApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title(f"{APP_TITLE} {APP_VERSION}")
-        self.root.geometry("920x740")
-        self.root.minsize(840, 660)
+        self.root.geometry("980x810")
+        self.root.minsize(900, 720)
         self.root.configure(bg=COLOR_BG)
 
         self.ui_queue: queue.Queue[Callable[[], None]] = queue.Queue()
         self.samloader_exe = locate_samloader_exe()
+        self.adb_exe = locate_adb_exe()
         self.runner = SamloaderRunner(self.samloader_exe) if self.samloader_exe else None
+        self.adb = AdbClient(self.adb_exe) if self.adb_exe else None
 
         self.busy = False
         self.flashing_now = False
         self.versions: List[FirmwareVersionInfo] = []
+        self.connected_adb_info: Optional[AdbDeviceInfo] = None
         self._last_line_was_cr = False
 
         # 表单变量
@@ -90,14 +108,25 @@ class SamsungU1FlasherApp:
         self.var_usb_backend = tk.StringVar(value="vcom")
         self.var_threads = tk.StringVar(value="8")
         self.var_save_root = tk.StringVar(value=str(app_base_dir() / "firmware"))
-        self.var_status = tk.StringVar(value="就绪：请输入型号并点击「查询 U1 版本」或「一键下载并刷入 U1」")
-        self.var_device_status = tk.StringVar(value="设备状态：未检测")
+        self.var_status = tk.StringVar(value="就绪：可先点「一键全面检测」或直接输入型号刷入 U1")
+        self.var_device_badge = tk.StringVar(value="设备状态：未检测")
+
+        # 连接检测展示变量
+        self.var_driver_summary = tk.StringVar(value="驱动 / 端口：尚未检测")
+        self.var_adb_summary = tk.StringVar(value="开机 ADB：尚未读取（开机打开 USB 调试插线后可自动读型号与 BL 位）")
+
+        # 免 Root 工具箱变量
+        self.var_shizuku_status = tk.StringVar(value="Shizuku 状态：尚未检测（需先在手机安装 Shizuku App 并打开 USB 调试）")
+        self.var_pkg_name = tk.StringVar(value="")
+        self.var_custom_adb = tk.StringVar(value="getprop ro.csc.sales_code")
+
+        self.interactive_widgets: List[tk.Widget] = []
 
         self._setup_styles()
         self._build_ui()
         self._bind_events()
         self._update_model_preview()
-        self._check_kernel_on_start()
+        self._check_kernels_on_start()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(50, self._drain_ui_queue)
@@ -112,18 +141,25 @@ class SamsungU1FlasherApp:
         default_font = ("Microsoft YaHei UI", 9)
         bold_font = ("Microsoft YaHei UI", 9, "bold")
         style.configure(".", font=default_font, background=COLOR_BG, foreground=COLOR_TEXT)
+        style.configure("TNotebook", background=COLOR_BG, borderwidth=0)
+        style.configure("TNotebook.Tab", font=bold_font, padding=(14, 6))
+        style.configure("Tab.TFrame", background=COLOR_BG)
         style.configure("Card.TFrame", background=COLOR_CARD)
         style.configure("Card.TLabel", background=COLOR_CARD, foreground=COLOR_TEXT)
         style.configure("CardMuted.TLabel", background=COLOR_CARD, foreground=COLOR_MUTED)
         style.configure("CardTitle.TLabel", background=COLOR_CARD, foreground=COLOR_PRIMARY, font=("Microsoft YaHei UI", 10, "bold"))
         style.configure("Card.TCheckbutton", background=COLOR_CARD, foreground=COLOR_TEXT)
         style.configure("Card.TRadiobutton", background=COLOR_CARD, foreground=COLOR_TEXT)
-        style.configure("Action.TButton", font=bold_font, padding=(12, 6))
-        style.configure("TProgressbar", thickness=14)
+        style.configure("Action.TButton", font=bold_font, padding=(10, 5))
+        style.configure("TProgressbar", thickness=13)
+
+    def _register(self, widget: tk.Widget) -> tk.Widget:
+        self.interactive_widgets.append(widget)
+        return widget
 
     def _build_ui(self) -> None:
         # 顶部标题栏
-        header = tk.Frame(self.root, bg=COLOR_PRIMARY, height=58)
+        header = tk.Frame(self.root, bg=COLOR_PRIMARY, height=56)
         header.pack(fill="x")
         header.pack_propagate(False)
 
@@ -133,228 +169,82 @@ class SamsungU1FlasherApp:
             bg=COLOR_PRIMARY,
             fg="#FFFFFF",
             font=("Microsoft YaHei UI", 13, "bold"),
-        ).pack(side="left", padx=18, pady=(10, 0), anchor="n")
+        ).pack(side="left", padx=16, pady=(10, 0), anchor="n")
 
         tk.Label(
             header,
-            text="基于 samloader-rs 官方内核  |  自动映射 U → U1  |  流式解密与校验",
+            text=f"{APP_VERSION}  |  samloader-rs + ADB 双内核  |  自动 BL 防呆 + Shizuku 免 Root",
             bg=COLOR_PRIMARY,
             fg="#CBD5E1",
             font=("Microsoft YaHei UI", 9),
-        ).pack(side="left", padx=(6, 0), pady=(16, 0), anchor="n")
+        ).pack(side="left", padx=(6, 0), pady=(15, 0), anchor="n")
 
         self.lbl_device_badge = tk.Label(
             header,
-            textvariable=self.var_device_status,
+            textvariable=self.var_device_badge,
             bg="#1E3A8A",
             fg="#E2E8F0",
             font=("Microsoft YaHei UI", 9),
             padx=10,
             pady=4,
         )
-        self.lbl_device_badge.pack(side="right", padx=16, pady=14)
+        self.lbl_device_badge.pack(side="right", padx=14, pady=13)
 
         main = tk.Frame(self.root, bg=COLOR_BG)
-        main.pack(fill="both", expand=True, padx=14, pady=12)
+        main.pack(fill="both", expand=True, padx=12, pady=10)
 
-        # 卡片 1：型号与版本查询
-        card1 = self._make_card(main, "1. 型号与 U1 目标固件")
-        row1 = ttk.Frame(card1, style="Card.TFrame")
-        row1.pack(fill="x", pady=(6, 4))
+        # 上半区：功能选项卡
+        self.notebook = ttk.Notebook(main)
+        self.notebook.pack(fill="x")
 
-        ttk.Label(row1, text="输入型号：", style="Card.TLabel").pack(side="left")
-        self.entry_model = ttk.Entry(row1, textvariable=self.var_model_input, width=18, font=("Consolas", 10, "bold"))
-        self.entry_model.pack(side="left", padx=(4, 12))
+        tab_flash = ttk.Frame(self.notebook, style="Tab.TFrame", padding=(0, 8, 0, 0))
+        tab_adb = ttk.Frame(self.notebook, style="Tab.TFrame", padding=(0, 8, 0, 0))
+        self.notebook.add(tab_flash, text="  U1 刷机与连接检测  ")
+        self.notebook.add(tab_adb, text="  免 Root 工具箱 (Shizuku / ADB)  ")
 
-        ttk.Label(row1, text="区域 CSC：", style="Card.TLabel").pack(side="left")
-        self.combo_csc = ttk.Combobox(row1, textvariable=self.var_csc, values=COMMON_U1_CSCS, width=8, font=("Consolas", 10))
-        self.combo_csc.pack(side="left", padx=(4, 12))
+        self._build_flash_tab(tab_flash)
+        self._build_adb_tab(tab_adb)
 
-        ttk.Checkbutton(
-            row1,
-            text="自动转为美版无锁 U1 型号",
-            variable=self.var_auto_u1,
-            style="Card.TCheckbutton",
-            command=self._update_model_preview,
-        ).pack(side="left", padx=(0, 12))
+        # 中间：状态栏 + 进度条 + 停止按钮
+        status_bar = tk.Frame(main, bg=COLOR_BG)
+        status_bar.pack(fill="x", pady=(8, 6))
 
-        ttk.Checkbutton(
-            row1,
-            text="列出历史版本",
-            variable=self.var_list_all,
-            style="Card.TCheckbutton",
-        ).pack(side="left")
+        top_status = tk.Frame(status_bar, bg=COLOR_BG)
+        top_status.pack(fill="x", pady=(0, 4))
 
-        self.lbl_model_preview = tk.Label(
-            card1,
-            text="",
-            bg=COLOR_CARD,
-            fg=COLOR_SUCCESS,
+        tk.Label(
+            top_status,
+            textvariable=self.var_status,
+            bg=COLOR_BG,
+            fg=COLOR_TEXT,
             font=("Microsoft YaHei UI", 9, "bold"),
             anchor="w",
-            justify="left",
-        )
-        self.lbl_model_preview.pack(fill="x", pady=(2, 2))
-
-        self.lbl_model_warning = tk.Label(
-            card1,
-            text="",
-            bg=COLOR_WARN_BG,
-            fg=COLOR_WARN_FG,
-            font=("Microsoft YaHei UI", 9),
-            anchor="w",
-            justify="left",
-            padx=8,
-            pady=4,
-        )
-
-        row_ver = ttk.Frame(card1, style="Card.TFrame")
-        row_ver.pack(fill="x", pady=(6, 2))
-        ttk.Label(row_ver, text="目标版本：", style="Card.TLabel").pack(side="left")
-        self.combo_version = ttk.Combobox(
-            row_ver,
-            textvariable=self.var_selected_version,
-            state="readonly",
-            font=("Consolas", 9),
-        )
-        self.combo_version.pack(side="left", fill="x", expand=True, padx=(4, 8))
-        self.btn_query = ttk.Button(row_ver, text="查询 U1 版本", command=self._on_check_update)
-        self.btn_query.pack(side="left")
-
-        self.lbl_bl_tip = tk.Label(
-            card1,
-            text="提示：查询后会自动标出 BL 二进制位（PDA 倒数第 5 位）。手机当前系统 BL 位必须 ≤ 目标固件 BL 位才能刷入。",
-            bg=COLOR_WARN_BG,
-            fg=COLOR_WARN_FG,
-            font=("Microsoft YaHei UI", 8),
-            anchor="w",
-            padx=8,
-            pady=4,
-        )
-        self.lbl_bl_tip.pack(fill="x", pady=(6, 0))
-
-        # 卡片 2：刷机与下载设置
-        card2 = self._make_card(main, "2. 下载与刷机参数")
-
-        row_csc_mode = ttk.Frame(card2, style="Card.TFrame")
-        row_csc_mode.pack(fill="x", pady=(6, 4))
-        ttk.Label(row_csc_mode, text="数据分区：", style="Card.TLabel").pack(side="left")
-        ttk.Radiobutton(
-            row_csc_mode,
-            text="CSC（清空全部数据，U 跨刷 U1 强烈推荐）",
-            value="csc",
-            variable=self.var_csc_mode,
-            style="Card.TRadiobutton",
-        ).pack(side="left", padx=(6, 16))
-        ttk.Radiobutton(
-            row_csc_mode,
-            text="HOME_CSC（保留数据，仅适合已是 U1 升级）",
-            value="home_csc",
-            variable=self.var_csc_mode,
-            style="Card.TRadiobutton",
-        ).pack(side="left")
-
-        row_opts = ttk.Frame(card2, style="Card.TFrame")
-        row_opts.pack(fill="x", pady=(4, 4))
-
-        ttk.Checkbutton(row_opts, text="刷前 MD5 校验", variable=self.var_verify_md5, style="Card.TCheckbutton").pack(side="left", padx=(0, 14))
-        ttk.Checkbutton(row_opts, text="刷完自动重启", variable=self.var_auto_reboot, style="Card.TCheckbutton").pack(side="left", padx=(0, 14))
-        ttk.Checkbutton(row_opts, text="忽略本地缓存强制重下", variable=self.var_force_redownload, style="Card.TCheckbutton").pack(side="left", padx=(0, 18))
-
-        ttk.Label(row_opts, text="USB 后端：", style="Card.TLabel").pack(side="left")
-        ttk.Combobox(
-            row_opts,
-            textvariable=self.var_usb_backend,
-            values=["vcom", "nusb"],
-            state="readonly",
-            width=7,
-        ).pack(side="left", padx=(4, 12))
-
-        ttk.Label(row_opts, text="下载线程：", style="Card.TLabel").pack(side="left")
-        ttk.Combobox(
-            row_opts,
-            textvariable=self.var_threads,
-            values=["4", "8", "12", "16"],
-            state="readonly",
-            width=4,
-        ).pack(side="left", padx=(4, 0))
-
-        row_dir = ttk.Frame(card2, style="Card.TFrame")
-        row_dir.pack(fill="x", pady=(4, 0))
-        ttk.Label(row_dir, text="固件保存：", style="Card.TLabel").pack(side="left")
-        ttk.Entry(row_dir, textvariable=self.var_save_root, font=("Consolas", 9)).pack(side="left", fill="x", expand=True, padx=(4, 6))
-        ttk.Button(row_dir, text="浏览...", command=self._on_browse_dir).pack(side="left", padx=(0, 4))
-        ttk.Button(row_dir, text="打开目录", command=self._on_open_dir).pack(side="left")
-
-        # 操作按钮区
-        action_bar = tk.Frame(main, bg=COLOR_BG)
-        action_bar.pack(fill="x", pady=(10, 8))
-
-        self.btn_one_click = tk.Button(
-            action_bar,
-            text="一键下载并刷入 U1",
-            bg=COLOR_PRIMARY,
-            fg="#FFFFFF",
-            activebackground=COLOR_PRIMARY_HOVER,
-            activeforeground="#FFFFFF",
-            relief="flat",
-            cursor="hand2",
-            font=("Microsoft YaHei UI", 10, "bold"),
-            padx=18,
-            pady=7,
-            command=self._on_one_click_flash,
-        )
-        self.btn_one_click.pack(side="left", padx=(0, 8))
-
-        self.btn_download_only = ttk.Button(action_bar, text="仅下载并校验固件", style="Action.TButton", command=self._on_download_only)
-        self.btn_download_only.pack(side="left", padx=(0, 8))
-
-        self.btn_flash_local = ttk.Button(action_bar, text="从本地目录直接刷机", style="Action.TButton", command=self._on_flash_local)
-        self.btn_flash_local.pack(side="left", padx=(0, 8))
-
-        self.btn_detect = ttk.Button(action_bar, text="检测挖煤设备", command=self._on_detect_device)
-        self.btn_detect.pack(side="left", padx=(0, 6))
-
-        self.btn_reboot_dl = ttk.Button(action_bar, text="开机进挖煤", command=self._on_reboot_download)
-        self.btn_reboot_dl.pack(side="left", padx=(0, 6))
+        ).pack(side="left", fill="x", expand=True)
 
         self.btn_stop = tk.Button(
-            action_bar,
+            top_status,
             text="停止任务",
             bg="#E2E8F0",
             fg=COLOR_DANGER,
             relief="flat",
             font=("Microsoft YaHei UI", 9, "bold"),
             padx=12,
-            pady=6,
+            pady=2,
             state="disabled",
             command=self._on_stop_task,
         )
         self.btn_stop.pack(side="right")
 
-        # 进度条与状态栏
-        status_frame = tk.Frame(main, bg=COLOR_BG)
-        status_frame.pack(fill="x", pady=(0, 6))
-
-        tk.Label(
-            status_frame,
-            textvariable=self.var_status,
-            bg=COLOR_BG,
-            fg=COLOR_TEXT,
-            font=("Microsoft YaHei UI", 9, "bold"),
-            anchor="w",
-        ).pack(fill="x", pady=(0, 4))
-
-        self.progress = ttk.Progressbar(status_frame, mode="determinate", maximum=100)
+        self.progress = ttk.Progressbar(status_bar, mode="determinate", maximum=100)
         self.progress.pack(fill="x")
 
-        # 实时日志区
-        log_card = self._make_card(main, "3. 运行日志", expand=True)
+        # 下半区：统一实时终端日志
+        log_card = self._make_card(main, "运行日志（实时输出）", expand=True)
         log_tools = ttk.Frame(log_card, style="Card.TFrame")
         log_tools.pack(fill="x", pady=(2, 4))
         ttk.Label(
             log_tools,
-            text="下载进度、校验结果、挖煤设备识别及刷写详情都会实时显示在下方：",
+            text="驱动/ADB 读机、Shizuku 激活、固件下载进度、MD5 校验与刷写输出统一显示在下方：",
             style="CardMuted.TLabel",
         ).pack(side="left")
         ttk.Button(log_tools, text="清空日志", command=self._clear_log).pack(side="right", padx=(4, 0))
@@ -374,16 +264,269 @@ class SamsungU1FlasherApp:
             state="disabled",
             padx=10,
             pady=8,
+            height=11,
         )
         scroll = ttk.Scrollbar(log_wrap, orient="vertical", command=self.txt_log.yview)
         self.txt_log.configure(yscrollcommand=scroll.set)
         self.txt_log.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
 
+    def _build_flash_tab(self, parent: ttk.Frame) -> None:
+        # 卡片 1：常用手机连接检测（驱动 + ADB 自动读机 + 挖煤检测）
+        card_conn = self._make_card(parent, "1. 手机连接检测与自动读机")
+        conn_btns = ttk.Frame(card_conn, style="Card.TFrame")
+        conn_btns.pack(fill="x", pady=(6, 4))
+
+        self._register(
+            ttk.Button(conn_btns, text="一键全面检测 (驱动+ADB+挖煤)", style="Action.TButton", command=self._on_full_connection_check)
+        ).pack(side="left", padx=(0, 6))
+        self._register(
+            ttk.Button(conn_btns, text="ADB 读机并自动填型号", command=self._on_adb_read_device)
+        ).pack(side="left", padx=(0, 6))
+        self._register(
+            ttk.Button(conn_btns, text="ADB 重启进挖煤", command=self._on_adb_reboot_download)
+        ).pack(side="left", padx=(0, 6))
+        self._register(
+            ttk.Button(conn_btns, text="检测挖煤设备", command=self._on_detect_download_mode)
+        ).pack(side="left", padx=(0, 6))
+        self._register(
+            ttk.Button(conn_btns, text="Modem 指令进挖煤", command=self._on_samloader_reboot_download)
+        ).pack(side="left")
+
+        tk.Label(
+            card_conn,
+            textvariable=self.var_driver_summary,
+            bg=COLOR_CARD,
+            fg=COLOR_MUTED,
+            font=("Microsoft YaHei UI", 8),
+            anchor="w",
+        ).pack(fill="x", pady=(2, 0))
+        tk.Label(
+            card_conn,
+            textvariable=self.var_adb_summary,
+            bg=COLOR_CARD,
+            fg=COLOR_TEXT,
+            font=("Consolas", 9),
+            anchor="w",
+        ).pack(fill="x", pady=(2, 0))
+
+        # 卡片 2：型号与目标 U1 固件
+        card_fw = self._make_card(parent, "2. 型号与 U1 目标固件")
+        row1 = ttk.Frame(card_fw, style="Card.TFrame")
+        row1.pack(fill="x", pady=(6, 4))
+
+        ttk.Label(row1, text="输入型号：", style="Card.TLabel").pack(side="left")
+        self.entry_model = ttk.Entry(row1, textvariable=self.var_model_input, width=18, font=("Consolas", 10, "bold"))
+        self._register(self.entry_model).pack(side="left", padx=(4, 12))
+
+        ttk.Label(row1, text="区域 CSC：", style="Card.TLabel").pack(side="left")
+        self.combo_csc = ttk.Combobox(row1, textvariable=self.var_csc, values=COMMON_U1_CSCS, width=8, font=("Consolas", 10))
+        self._register(self.combo_csc).pack(side="left", padx=(4, 12))
+
+        ttk.Checkbutton(
+            row1,
+            text="自动转为美版无锁 U1 型号",
+            variable=self.var_auto_u1,
+            style="Card.TCheckbutton",
+            command=self._update_model_preview,
+        ).pack(side="left", padx=(0, 12))
+
+        ttk.Checkbutton(row1, text="列出历史版本", variable=self.var_list_all, style="Card.TCheckbutton").pack(side="left")
+
+        self.lbl_model_preview = tk.Label(
+            card_fw,
+            text="",
+            bg=COLOR_CARD,
+            fg=COLOR_SUCCESS,
+            font=("Microsoft YaHei UI", 9, "bold"),
+            anchor="w",
+        )
+        self.lbl_model_preview.pack(fill="x", pady=(2, 0))
+
+        self.lbl_model_warning = tk.Label(
+            card_fw,
+            text="",
+            bg=COLOR_WARN_BG,
+            fg=COLOR_WARN_FG,
+            font=("Microsoft YaHei UI", 8),
+            anchor="w",
+            padx=8,
+            pady=3,
+        )
+
+        row_ver = ttk.Frame(card_fw, style="Card.TFrame")
+        row_ver.pack(fill="x", pady=(6, 2))
+        ttk.Label(row_ver, text="目标版本：", style="Card.TLabel").pack(side="left")
+        self.combo_version = ttk.Combobox(
+            row_ver,
+            textvariable=self.var_selected_version,
+            state="readonly",
+            font=("Consolas", 9),
+        )
+        self.combo_version.pack(side="left", fill="x", expand=True, padx=(4, 8))
+        self._register(ttk.Button(row_ver, text="查询 U1 版本", command=self._on_check_update)).pack(side="left")
+
+        self.lbl_bl_tip = tk.Label(
+            card_fw,
+            text="BL 防回滚提示：先点「ADB 读机」再点「查询 U1 版本」，程序会自动比对手机当前 BL 位与目标固件 BL 位。",
+            bg=COLOR_WARN_BG,
+            fg=COLOR_WARN_FG,
+            font=("Microsoft YaHei UI", 8, "bold"),
+            anchor="w",
+            padx=8,
+            pady=4,
+        )
+        self.lbl_bl_tip.pack(fill="x", pady=(4, 0))
+
+        # 卡片 3：下载与刷机参数 + 主操作按钮
+        card_opt = self._make_card(parent, "3. 刷机参数与一键执行")
+        row_csc = ttk.Frame(card_opt, style="Card.TFrame")
+        row_csc.pack(fill="x", pady=(5, 3))
+        ttk.Label(row_csc, text="数据分区：", style="Card.TLabel").pack(side="left")
+        ttk.Radiobutton(
+            row_csc,
+            text="CSC（清空数据，U 跨刷 U1 强烈推荐）",
+            value="csc",
+            variable=self.var_csc_mode,
+            style="Card.TRadiobutton",
+        ).pack(side="left", padx=(6, 14))
+        ttk.Radiobutton(
+            row_csc,
+            text="HOME_CSC（保留数据，仅限 U1 同系升级）",
+            value="home_csc",
+            variable=self.var_csc_mode,
+            style="Card.TRadiobutton",
+        ).pack(side="left")
+
+        row_opts = ttk.Frame(card_opt, style="Card.TFrame")
+        row_opts.pack(fill="x", pady=(2, 4))
+        ttk.Checkbutton(row_opts, text="刷前 MD5 校验", variable=self.var_verify_md5, style="Card.TCheckbutton").pack(side="left", padx=(0, 12))
+        ttk.Checkbutton(row_opts, text="刷完自动重启", variable=self.var_auto_reboot, style="Card.TCheckbutton").pack(side="left", padx=(0, 12))
+        ttk.Checkbutton(row_opts, text="忽略缓存重下", variable=self.var_force_redownload, style="Card.TCheckbutton").pack(side="left", padx=(0, 14))
+
+        ttk.Label(row_opts, text="USB 后端：", style="Card.TLabel").pack(side="left")
+        ttk.Combobox(row_opts, textvariable=self.var_usb_backend, values=["vcom", "nusb"], state="readonly", width=7).pack(side="left", padx=(4, 10))
+        ttk.Label(row_opts, text="线程：", style="Card.TLabel").pack(side="left")
+        ttk.Combobox(row_opts, textvariable=self.var_threads, values=["4", "8", "12", "16"], state="readonly", width=4).pack(side="left", padx=(4, 10))
+        ttk.Label(row_opts, text="保存目录：", style="Card.TLabel").pack(side="left")
+        ttk.Entry(row_opts, textvariable=self.var_save_root, font=("Consolas", 8)).pack(side="left", fill="x", expand=True, padx=(4, 4))
+        ttk.Button(row_opts, text="浏览", width=5, command=self._on_browse_dir).pack(side="left", padx=(0, 2))
+        ttk.Button(row_opts, text="打开", width=5, command=self._on_open_dir).pack(side="left")
+
+        row_actions = tk.Frame(card_opt, bg=COLOR_CARD)
+        row_actions.pack(fill="x", pady=(6, 0))
+
+        self.btn_one_click = tk.Button(
+            row_actions,
+            text="一键下载并刷入 U1",
+            bg=COLOR_PRIMARY,
+            fg="#FFFFFF",
+            activebackground=COLOR_PRIMARY_HOVER,
+            activeforeground="#FFFFFF",
+            relief="flat",
+            cursor="hand2",
+            font=("Microsoft YaHei UI", 10, "bold"),
+            padx=18,
+            pady=6,
+            command=self._on_one_click_flash,
+        )
+        self._register(self.btn_one_click).pack(side="left", padx=(0, 8))
+
+        self._register(
+            ttk.Button(row_actions, text="仅下载并校验固件", style="Action.TButton", command=self._on_download_only)
+        ).pack(side="left", padx=(0, 8))
+        self._register(
+            ttk.Button(row_actions, text="从本地目录直接刷机", style="Action.TButton", command=self._on_flash_local)
+        ).pack(side="left")
+
+    def _build_adb_tab(self, parent: ttk.Frame) -> None:
+        # 卡片 A：Shizuku 免 Root 激活
+        card_sz = self._make_card(parent, "1. Shizuku 免 Root 系统级权限激活（不解 BL / 不熔断 Knox）")
+        tk.Label(
+            card_sz,
+            text=(
+                "适用于美版 U/U1 等锁 BL 三星机型：无需 Root，激活 Shizuku 后可配合 Scene、冰箱、雹(Hail)、黑阈、App Ops 等"
+                "实现软件冻结、精简预装、高级系统管理。"
+            ),
+            bg=COLOR_CARD,
+            fg=COLOR_MUTED,
+            font=("Microsoft YaHei UI", 8),
+            anchor="w",
+            justify="left",
+        ).pack(fill="x", pady=(4, 6))
+
+        sz_btns = ttk.Frame(card_sz, style="Card.TFrame")
+        sz_btns.pack(fill="x", pady=(0, 4))
+
+        self.btn_activate_shizuku = tk.Button(
+            sz_btns,
+            text="一键激活 Shizuku 服务",
+            bg=COLOR_SUCCESS,
+            fg="#FFFFFF",
+            activebackground="#115E59",
+            activeforeground="#FFFFFF",
+            relief="flat",
+            cursor="hand2",
+            font=("Microsoft YaHei UI", 9, "bold"),
+            padx=14,
+            pady=5,
+            command=self._on_activate_shizuku,
+        )
+        self._register(self.btn_activate_shizuku).pack(side="left", padx=(0, 8))
+        self._register(ttk.Button(sz_btns, text="检测 Shizuku 状态", command=self._on_check_shizuku)).pack(side="left", padx=(0, 8))
+        self._register(ttk.Button(sz_btns, text="开启无线 ADB (5555 端口)", command=self._on_enable_tcpip)).pack(side="left")
+
+        self.lbl_shizuku = tk.Label(
+            card_sz,
+            textvariable=self.var_shizuku_status,
+            bg=COLOR_WARN_BG,
+            fg=COLOR_WARN_FG,
+            font=("Microsoft YaHei UI", 9),
+            anchor="w",
+            padx=8,
+            pady=4,
+        )
+        self.lbl_shizuku.pack(fill="x", pady=(4, 0))
+
+        # 卡片 B：常用三星免 Root ADB 工具箱
+        card_tools = self._make_card(parent, "2. 常用三星免 Root ADB 快捷工具")
+
+        row_quick = ttk.Frame(card_tools, style="Card.TFrame")
+        row_quick.pack(fill="x", pady=(6, 6))
+        self._register(ttk.Button(row_quick, text="查看 CSC / 运营商详情", command=self._on_inspect_csc)).pack(side="left", padx=(0, 6))
+        self._register(ttk.Button(row_quick, text="导出设备信息快照 (.txt)", command=self._on_export_device_snapshot)).pack(side="left", padx=(0, 6))
+        self._register(ttk.Button(row_quick, text="一键安装本地 APK", command=self._on_install_apk)).pack(side="left", padx=(0, 6))
+        self._register(ttk.Button(row_quick, text="动画提速 (0.5x)", command=lambda: self._on_set_anim_scale("0.5"))).pack(side="left", padx=(0, 6))
+        self._register(ttk.Button(row_quick, text="恢复默认动画 (1.0x)", command=lambda: self._on_set_anim_scale("1.0"))).pack(side="left")
+
+        row_reboot = ttk.Frame(card_tools, style="Card.TFrame")
+        row_reboot.pack(fill="x", pady=(0, 6))
+        ttk.Label(row_reboot, text="快捷重启：", style="Card.TLabel").pack(side="left")
+        self._register(ttk.Button(row_reboot, text="普通重启", command=lambda: self._on_adb_reboot(""))).pack(side="left", padx=(4, 6))
+        self._register(ttk.Button(row_reboot, text="重启到 Recovery", command=lambda: self._on_adb_reboot("recovery"))).pack(side="left", padx=(0, 6))
+        self._register(ttk.Button(row_reboot, text="重启到挖煤 (Download)", command=lambda: self._on_adb_reboot("download"))).pack(side="left")
+
+        # 软件包安全停用/恢复（免 Root 精简预装）
+        row_pkg = ttk.Frame(card_tools, style="Card.TFrame")
+        row_pkg.pack(fill="x", pady=(2, 4))
+        ttk.Label(row_pkg, text="应用包名：", style="Card.TLabel").pack(side="left")
+        self._register(ttk.Entry(row_pkg, textvariable=self.var_pkg_name, width=32, font=("Consolas", 9))).pack(side="left", padx=(4, 6))
+        self._register(ttk.Button(row_pkg, text="停用(冻结)", command=self._on_disable_pkg)).pack(side="left", padx=(0, 4))
+        self._register(ttk.Button(row_pkg, text="恢复(启用)", command=self._on_enable_pkg)).pack(side="left", padx=(0, 6))
+        self._register(ttk.Button(row_pkg, text="列出已停用包", command=lambda: self._on_list_pkgs("-d"))).pack(side="left", padx=(0, 4))
+        self._register(ttk.Button(row_pkg, text="列出第三方包", command=lambda: self._on_list_pkgs("-3"))).pack(side="left")
+
+        # 自定义 ADB Shell
+        row_shell = ttk.Frame(card_tools, style="Card.TFrame")
+        row_shell.pack(fill="x", pady=(4, 0))
+        ttk.Label(row_shell, text="adb shell：", style="Card.TLabel").pack(side="left")
+        self._register(ttk.Entry(row_shell, textvariable=self.var_custom_adb, font=("Consolas", 9))).pack(side="left", fill="x", expand=True, padx=(4, 6))
+        self._register(ttk.Button(row_shell, text="执行命令", command=self._on_run_custom_shell)).pack(side="left")
+
     def _make_card(self, parent: tk.Widget, title: str, expand: bool = False) -> tk.Frame:
         outer = tk.Frame(parent, bg=COLOR_CARD, highlightbackground=COLOR_BORDER, highlightthickness=1)
-        outer.pack(fill="both" if expand else "x", expand=expand, pady=(0, 8))
-        inner = tk.Frame(outer, bg=COLOR_CARD, padx=12, pady=10)
+        outer.pack(fill="both" if expand else "x", expand=expand, pady=(0, 7))
+        inner = tk.Frame(outer, bg=COLOR_CARD, padx=11, pady=8)
         inner.pack(fill="both", expand=True)
         ttk.Label(inner, text=title, style="CardTitle.TLabel").pack(anchor="w")
         return inner
@@ -393,43 +536,64 @@ class SamsungU1FlasherApp:
         self.var_csc.trace_add("write", lambda *_: self._update_model_preview())
         self.combo_version.bind("<<ComboboxSelected>>", self._on_version_selected)
 
-    def _check_kernel_on_start(self) -> None:
+    def _check_kernels_on_start(self) -> None:
         if not self.samloader_exe:
-            self._append_log("【错误】未找到内置 samloader.exe，请将官方 samloader.exe 放到程序同级 bin 目录。")
+            self._append_log("【错误】未找到内置 samloader.exe，刷机与下载功能不可用。")
             self.var_status.set("缺少内核：未找到 samloader.exe")
-            self._set_controls_enabled(False)
-            return
-        self._append_log(f"内核已就绪：{self.samloader_exe}")
-        self._append_log("使用提示：U 跨刷 U1 建议先备份数据并保持勾选「CSC（清空数据）」，刷机前需安装三星 USB 驱动。")
+        else:
+            self._append_log(f"刷机内核已就绪：{self.samloader_exe}")
+
+        if not self.adb_exe:
+            self._append_log("【提示】未找到内置 adb.exe，ADB 读机与 Shizuku 激活功能不可用。")
+        else:
+            self._append_log(f"ADB 内核已就绪：{self.adb_exe}")
+
+        self._append_log("提示：点击「一键全面检测」可自动检查三星 USB 驱动、读取开机手机真实型号与 BL 位，或识别挖煤设备。")
 
     def _update_model_preview(self) -> None:
         res = normalize_model(self.var_model_input.get(), force_u1=self.var_auto_u1.get())
         csc = self.var_csc.get().strip().upper() or "XAA"
         if res.valid:
-            self.lbl_model_preview.configure(
-                text=f"{res.message}   |   区域 CSC：{csc}",
-                fg=COLOR_SUCCESS,
-            )
+            self.lbl_model_preview.configure(text=f"{res.message}   |   区域 CSC：{csc}", fg=COLOR_SUCCESS)
         else:
             self.lbl_model_preview.configure(text=res.message, fg=COLOR_DANGER)
 
         if res.warning:
             self.lbl_model_warning.configure(text=res.warning)
             if not self.lbl_model_warning.winfo_ismapped():
-                self.lbl_model_warning.pack(fill="x", pady=(2, 2))
-        else:
-            if self.lbl_model_warning.winfo_ismapped():
-                self.lbl_model_warning.pack_forget()
+                self.lbl_model_warning.pack(fill="x", pady=(2, 0))
+        elif self.lbl_model_warning.winfo_ismapped():
+            self.lbl_model_warning.pack_forget()
 
-    def _on_version_selected(self, _event: object = None) -> None:
-        info = self._get_selected_version_info()
-        if info:
+    def _refresh_bl_banner(self) -> None:
+        ver = self._get_selected_version_info()
+        dev = self.connected_adb_info
+        if ver and dev and dev.bl_decimal is not None:
+            can_flash, msg = compare_bl_levels(dev.bl_bit, dev.bl_decimal, ver.bl_bit, ver.bl_decimal)
+            if can_flash is True:
+                self.lbl_bl_tip.configure(text=f"✓ {msg}", bg=COLOR_SUCCESS_BG, fg=COLOR_SUCCESS)
+            elif can_flash is False:
+                self.lbl_bl_tip.configure(text=f"✗ {msg}", bg=COLOR_DANGER_BG, fg=COLOR_DANGER)
+            else:
+                self.lbl_bl_tip.configure(text=msg, bg=COLOR_WARN_BG, fg=COLOR_WARN_FG)
+        elif ver:
             self.lbl_bl_tip.configure(
                 text=(
-                    f"已选固件 PDA：{info.pda}  |  目标 BL 位：{info.bl_display}  "
-                    "（请核对手机「设置 → 关于手机 → 软件信息 → 内部版本号」倒数第 5 位必须 ≤ 此值）"
-                )
+                    f"目标固件 PDA：{ver.pda}  |  目标 BL 位：{ver.bl_display}  "
+                    "（可插线点「ADB 读机」自动比对，或人工确认手机当前版本号倒数第 5 位 ≤ 此值）"
+                ),
+                bg=COLOR_WARN_BG,
+                fg=COLOR_WARN_FG,
             )
+        elif dev and dev.bl_bit:
+            self.lbl_bl_tip.configure(
+                text=f"已读取手机当前 BL 位：{dev.bl_display}（点击「查询 U1 版本」将自动比对是否允许刷入）",
+                bg=COLOR_SUCCESS_BG,
+                fg=COLOR_SUCCESS,
+            )
+
+    def _on_version_selected(self, _event: object = None) -> None:
+        self._refresh_bl_banner()
 
     def _get_validated_target(self) -> Optional[tuple[str, str]]:
         res = normalize_model(self.var_model_input.get(), force_u1=self.var_auto_u1.get())
@@ -501,7 +665,10 @@ class SamsungU1FlasherApp:
 
     def _set_busy(self, busy: bool, indeterminate: bool = True) -> None:
         self.busy = busy
-        self._set_controls_enabled(not busy)
+        state = "disabled" if busy else "normal"
+        for widget in self.interactive_widgets:
+            widget.configure(state=state)
+        self.combo_version.configure(state="disabled" if busy else "readonly")
         self.btn_stop.configure(state="normal" if busy else "disabled")
         if busy:
             if indeterminate:
@@ -515,21 +682,6 @@ class SamsungU1FlasherApp:
             self.progress.configure(mode="determinate")
             self.flashing_now = False
 
-    def _set_controls_enabled(self, enabled: bool) -> None:
-        state = "normal" if enabled else "disabled"
-        for widget in (
-            self.entry_model,
-            self.combo_csc,
-            self.btn_query,
-            self.btn_one_click,
-            self.btn_download_only,
-            self.btn_flash_local,
-            self.btn_detect,
-            self.btn_reboot_dl,
-        ):
-            widget.configure(state=state)
-        self.combo_version.configure(state="readonly" if enabled else "disabled")
-
     def _set_progress(self, pct: Optional[float]) -> None:
         if pct is None:
             return
@@ -538,14 +690,21 @@ class SamsungU1FlasherApp:
             self.progress.configure(mode="determinate")
         self.progress.configure(value=pct)
 
+    def _set_device_badge(self, text: str, ok: bool) -> None:
+        self.var_device_badge.set(f"设备状态：{text}")
+        self.lbl_device_badge.configure(bg="#065F46" if ok else "#7F1D1D", fg="#FFFFFF")
+
     def _start_worker(self, target: Callable[[], None]) -> None:
-        if self.busy or not self.runner:
+        if self.busy:
             return
-        self.runner.reset_cancel()
+        if self.runner:
+            self.runner.reset_cancel()
+        if self.adb:
+            self.adb.reset_cancel()
         self._set_busy(True, indeterminate=True)
         threading.Thread(target=target, daemon=True).start()
 
-    def _run_cmd(self, args: List[str], track_progress: bool = False) -> tuple[int, str]:
+    def _run_samloader(self, args: List[str], track_progress: bool = False) -> tuple[int, str]:
         assert self.runner is not None
         self._post_ui(lambda: self._append_log(f"> samloader {' '.join(args)}"))
         return self.runner.run(
@@ -554,21 +713,181 @@ class SamsungU1FlasherApp:
             on_progress=(lambda pct: self._post_ui(lambda p=pct: self._set_progress(p))) if track_progress else None,
         )
 
+    def _run_adb(self, args: List[str], timeout: Optional[float] = 30) -> tuple[int, str]:
+        assert self.adb is not None
+        self._post_ui(lambda: self._append_log(f"> adb {' '.join(args)}"))
+        return self.adb.run(
+            args,
+            on_line=lambda line, is_cr: self._post_ui(lambda l=line, cr=is_cr: self._append_log(l, replace_last=cr)),
+            timeout=timeout,
+        )
+
     def _on_stop_task(self) -> None:
-        if not self.runner:
-            return
         if self.flashing_now:
             ok = messagebox.askyesno(
                 "高危操作警告",
-                "当前正在向手机写入固件！强行中断可能导致手机系统损坏无法开机（需要重新挖煤刷机恢复）。\n\n确定要强行终止吗？",
+                "当前正在向手机写入固件！强行中断可能导致手机系统损坏无法开机（需重新进挖煤刷机恢复）。\n\n确定强行终止吗？",
             )
             if not ok:
                 return
-        if self.runner.cancel():
+        stopped = False
+        if self.runner:
+            stopped = self.runner.cancel() or stopped
+        if self.adb:
+            stopped = self.adb.cancel() or stopped
+        if stopped:
             self._append_log("已请求终止当前任务...")
             self.var_status.set("正在停止任务...")
 
+    # ========================= 连接检测与 ADB 自动读机 =========================
+
+    def _on_full_connection_check(self) -> None:
+        backend = self.var_usb_backend.get()
+
+        def worker() -> None:
+            try:
+                self._post_ui(lambda: self.var_status.set("正在检测 Windows 三星驱动、开机 ADB 与挖煤模式连接..."))
+                self._post_ui(lambda: self._append_log("=== 开始全面连接检测 ==="))
+
+                # 1. Windows 驱动 / 端口检测
+                drv = inspect_windows_samsung_drivers()
+                self._post_ui(lambda s=drv.summary_text(): self.var_driver_summary.set(f"驱动 / 端口：{s}"))
+                self._post_ui(lambda s=drv.summary_text(): self._append_log(f"[驱动检测] {s}"))
+                for item in drv.modem_ports + drv.adb_interfaces + drv.problem_devices:
+                    self._post_ui(lambda i=item: self._append_log(f"  - {i}"))
+
+                badge_text = "未检测到设备"
+                badge_ok = False
+
+                # 2. 开机 ADB 检测
+                if self.adb:
+                    info, msg = self.adb.read_device_info()
+                    if info and info.state == "device":
+                        self._apply_adb_device_info(info)
+                        badge_text = f"ADB 已连：{info.model or info.serial} (BL:{info.bl_bit or '?'})"
+                        badge_ok = True
+                        self._post_ui(lambda m=msg: self._append_log(f"[ADB 读机] {m}"))
+                    elif info and info.state == "unauthorized":
+                        self._post_ui(lambda m=msg: self.var_adb_summary.set(f"开机 ADB：{m}"))
+                        self._post_ui(lambda m=msg: self._append_log(f"[ADB 读机] {m}"))
+                        badge_text = "ADB 待手机授权"
+                    else:
+                        self._post_ui(lambda m=msg: self.var_adb_summary.set(f"开机 ADB：{m}"))
+                        self._post_ui(lambda m=msg: self._append_log(f"[ADB 读机] {m}"))
+
+                # 3. 挖煤模式检测
+                if self.runner:
+                    code, out = self._run_samloader(["--usb-backend", backend, "detect", "--json"])
+                    if code == 0:
+                        parsed = parse_detect_json(out)
+                        detail = ""
+                        if parsed:
+                            detail = " / ".join(
+                                str(x) for x in (parsed.get("model") or parsed.get("product"), parsed.get("port") or parsed.get("path")) if x
+                            )
+                        badge_text = f"挖煤已连：{detail}" if detail else "挖煤模式已连接"
+                        badge_ok = True
+                        self._post_ui(lambda t=badge_text: self._append_log(f"[挖煤检测] {t}"))
+
+                self._post_ui(lambda t=badge_text, ok=badge_ok: self._set_device_badge(t, ok))
+                self._post_ui(lambda t=badge_text: self.var_status.set(f"全面检测完成：{t}"))
+            finally:
+                self._post_ui(lambda: self._set_busy(False))
+
+        self._start_worker(worker)
+
+    def _apply_adb_device_info(self, info: AdbDeviceInfo) -> None:
+        def update() -> None:
+            self.connected_adb_info = info
+            self.var_adb_summary.set(f"开机 ADB：{info.summary_line()}")
+            if info.model:
+                self.var_model_input.set(info.model)
+            self._set_device_badge(f"ADB 已连：{info.model or info.serial} (BL:{info.bl_bit or '?'})", True)
+            self._refresh_bl_banner()
+
+        self._post_ui(update)
+
+    def _on_adb_read_device(self) -> None:
+        if not self.adb:
+            messagebox.showerror("缺少 ADB", "未找到内置 adb.exe，无法读取开机设备。")
+            return
+
+        def worker() -> None:
+            try:
+                self._post_ui(lambda: self.var_status.set("正在通过 ADB 读取开机手机型号、CSC 与 BL 位..."))
+                info, msg = self.adb.read_device_info()
+                self._post_ui(lambda m=msg: self._append_log(f"[ADB 读机] {m}"))
+                if info and info.state == "device":
+                    self._apply_adb_device_info(info)
+                    self._post_ui(
+                        lambda i=info: self.var_status.set(
+                            f"已读取手机 {i.model}（当前 BL 位：{i.bl_display}），已自动填入型号输入框"
+                        )
+                    )
+                else:
+                    self._post_ui(lambda m=msg: self.var_adb_summary.set(f"开机 ADB：{m}"))
+                    self._post_ui(lambda m=msg: self.var_status.set(m))
+            finally:
+                self._post_ui(lambda: self._set_busy(False))
+
+        self._start_worker(worker)
+
+    def _on_adb_reboot_download(self) -> None:
+        self._on_adb_reboot("download")
+
+    def _on_detect_download_mode(self) -> None:
+        if not self.runner:
+            return
+        backend = self.var_usb_backend.get()
+
+        def worker() -> None:
+            try:
+                self._post_ui(lambda: self.var_status.set(f"正在检测挖煤模式设备（USB 后端: {backend}）..."))
+                code, out = self._run_samloader(["--usb-backend", backend, "detect", "--json"])
+                if code == 0:
+                    info = parse_detect_json(out)
+                    summary = "已连接挖煤设备"
+                    if info:
+                        detail = " / ".join(
+                            str(x) for x in (info.get("model") or info.get("product"), info.get("port") or info.get("path")) if x
+                        )
+                        if detail:
+                            summary = f"挖煤已连：{detail}"
+                    self._post_ui(lambda s=summary: self._set_device_badge(s, True))
+                    self._post_ui(lambda s=summary: self.var_status.set(f"设备检测成功：{s}"))
+                else:
+                    self._post_ui(lambda: self._set_device_badge("未检测到挖煤设备", False))
+                    self._post_ui(lambda: self.var_status.set("未检测到挖煤模式设备：请确认已进 Download Mode 并装好三星驱动"))
+            finally:
+                self._post_ui(lambda: self._set_busy(False))
+
+        self._start_worker(worker)
+
+    def _on_samloader_reboot_download(self) -> None:
+        if not self.runner:
+            return
+        if not messagebox.askyesno("Modem 指令进挖煤", "将通过三星 Modem 通道发送进入 Download Mode 指令，确定继续？"):
+            return
+        backend = self.var_usb_backend.get()
+
+        def worker() -> None:
+            try:
+                self._post_ui(lambda: self.var_status.set("正在通过 Modem 通道发送进入挖煤模式指令..."))
+                code, _ = self._run_samloader(["--usb-backend", backend, "reboot-download"])
+                if code == 0:
+                    self._post_ui(lambda: self.var_status.set("指令已发送，等待手机进入蓝绿挖煤界面"))
+                else:
+                    self._post_ui(lambda: self.var_status.set("发送失败：如手机已开 USB 调试请改点「ADB 重启进挖煤」，或手动按键进挖煤"))
+            finally:
+                self._post_ui(lambda: self._set_busy(False))
+
+        self._start_worker(worker)
+
+    # ========================= U1 固件查询 / 下载 / 刷机 =========================
+
     def _on_check_update(self) -> None:
+        if not self.runner:
+            return
         target = self._get_validated_target()
         if not target:
             return
@@ -577,13 +896,12 @@ class SamsungU1FlasherApp:
 
         def worker() -> None:
             try:
-                self._post_ui(lambda: self.var_status.set(f"正在查询 {model} ({csc}) 官方最新 U1 固件..."))
+                self._post_ui(lambda: self.var_status.set(f"正在查询 {model} ({csc}) 官方 U1 固件..."))
                 args = ["check-update", "-m", model, "-r", csc]
                 if list_all:
                     args.append("-a")
-                code, out = self._run_cmd(args)
-                if self.runner and self.runner.is_cancelled:
-                    self._post_ui(lambda: self.var_status.set("已取消查询"))
+                code, out = self._run_samloader(args)
+                if self._check_cancelled():
                     return
                 if code != 0:
                     self._post_ui(lambda: self.var_status.set("查询失败，请检查型号、CSC 或网络连接"))
@@ -597,7 +915,7 @@ class SamsungU1FlasherApp:
                     self.versions = parsed
                     self.combo_version["values"] = [v.display_label for v in parsed]
                     self.combo_version.current(0)
-                    self._on_version_selected()
+                    self._refresh_bl_banner()
                     latest = parsed[0]
                     self.var_status.set(f"查询成功：共 {len(parsed)} 个版本，最新 PDA={latest.pda}（BL位: {latest.bl_display}）")
 
@@ -607,60 +925,6 @@ class SamsungU1FlasherApp:
 
         self._start_worker(worker)
 
-    def _on_detect_device(self) -> None:
-        backend = self.var_usb_backend.get()
-
-        def worker() -> None:
-            try:
-                self._post_ui(lambda: self.var_status.set(f"正在检测挖煤模式设备（USB 后端: {backend}）..."))
-                code, out = self._run_cmd(["--usb-backend", backend, "detect", "--json"])
-                if code == 0:
-                    info = parse_detect_json(out)
-                    summary = "已连接挖煤设备"
-                    if info:
-                        model = info.get("model") or info.get("product") or ""
-                        port = info.get("port") or info.get("path") or ""
-                        detail = " / ".join(x for x in (str(model), str(port)) if x)
-                        if detail:
-                            summary = f"已连接：{detail}"
-                    self._post_ui(lambda s=summary: self._set_device_badge(s, True))
-                    self._post_ui(lambda s=summary: self.var_status.set(f"设备检测成功：{s}"))
-                else:
-                    self._post_ui(lambda: self._set_device_badge("未检测到挖煤设备", False))
-                    self._post_ui(lambda: self.var_status.set("未检测到挖煤模式设备：请确认已装三星驱动并进入 Download Mode"))
-            finally:
-                self._post_ui(lambda: self._set_busy(False))
-
-        self._start_worker(worker)
-
-    def _on_reboot_download(self) -> None:
-        if not messagebox.askyesno(
-            "重启至挖煤模式",
-            "将向已连接的开机状态三星手机发送进入 Download Mode（挖煤模式）的指令。\n请确保手机已开机并通过数据线直连电脑。\n\n是否继续？",
-        ):
-            return
-        backend = self.var_usb_backend.get()
-
-        def worker() -> None:
-            try:
-                self._post_ui(lambda: self.var_status.set("正在发送重启到挖煤模式指令..."))
-                code, _ = self._run_cmd(["--usb-backend", backend, "reboot-download"])
-                if code == 0:
-                    self._post_ui(lambda: self.var_status.set("指令发送成功，请等待手机进入蓝绿挖煤界面后点击「检测挖煤设备」"))
-                else:
-                    self._post_ui(lambda: self.var_status.set("发送失败：可手动关机后按住「音量上+音量下」同时插线进入挖煤模式"))
-            finally:
-                self._post_ui(lambda: self._set_busy(False))
-
-        self._start_worker(worker)
-
-    def _set_device_badge(self, text: str, connected: bool) -> None:
-        self.var_device_status.set(f"设备状态：{text}")
-        self.lbl_device_badge.configure(
-            bg="#065F46" if connected else "#7F1D1D",
-            fg="#FFFFFF",
-        )
-
     def _on_download_only(self) -> None:
         self._start_download_pipeline(flash_after=False)
 
@@ -668,6 +932,8 @@ class SamsungU1FlasherApp:
         self._start_download_pipeline(flash_after=True)
 
     def _start_download_pipeline(self, flash_after: bool) -> None:
+        if not self.runner:
+            return
         target = self._get_validated_target()
         if not target:
             return
@@ -684,10 +950,9 @@ class SamsungU1FlasherApp:
         def worker() -> None:
             try:
                 ver_info = selected_ver
-                # 如果用户还没查过版本，先自动查一次最新版本以便明确文件夹名和 BL 位
                 if ver_info is None or not ver_info.pda.startswith(model.replace("SM-", "")):
                     self._post_ui(lambda: self.var_status.set(f"步骤 1/4：查询 {model} ({csc}) 最新 U1 固件..."))
-                    code, out = self._run_cmd(["check-update", "-m", model, "-r", csc])
+                    code, out = self._run_samloader(["check-update", "-m", model, "-r", csc])
                     if self._check_cancelled():
                         return
                     if code != 0:
@@ -703,11 +968,21 @@ class SamsungU1FlasherApp:
                         self.versions = items
                         self.combo_version["values"] = [v.display_label for v in items]
                         self.combo_version.current(0)
-                        self._on_version_selected()
+                        self._refresh_bl_banner()
 
                     self._post_ui(lambda p=parsed: sync_ver(p))
 
                 assert ver_info is not None
+                # 如果已经通过 ADB 读取过当前手机 BL 位，直接拦截降级风险
+                dev = self.connected_adb_info
+                if flash_after and dev and dev.bl_decimal is not None and ver_info.bl_decimal is not None:
+                    can_flash, bl_msg = compare_bl_levels(dev.bl_bit, dev.bl_decimal, ver_info.bl_bit, ver_info.bl_decimal)
+                    if can_flash is False:
+                        self._post_ui(lambda m=bl_msg: self._append_log(f"[BL 防回滚拦截] {m}"))
+                        self._post_ui(lambda m=bl_msg: self.var_status.set("已拦截：当前手机 BL 位高于目标 U1 固件，无法降级刷入"))
+                        self._post_ui(lambda m=bl_msg: messagebox.showerror("BL 防回滚拦截", m))
+                        return
+
                 out_dir = save_root / f"{model}_{csc}_{ver_info.pda}"
                 out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -739,11 +1014,11 @@ class SamsungU1FlasherApp:
                     if force_redownload:
                         dl_args.append("-f")
 
-                    code, _ = self._run_cmd(dl_args, track_progress=True)
+                    code, _ = self._run_samloader(dl_args, track_progress=True)
                     if self._check_cancelled():
                         return
                     if code != 0:
-                        self._post_ui(lambda: self.var_status.set("固件下载或解压失败，请查看日志（支持再次点击断点续传）"))
+                        self._post_ui(lambda: self.var_status.set("固件下载或解压失败，请查看日志（支持断点续传）"))
                         return
                     fw_files = find_firmware_files(out_dir, use_home_csc)
                 else:
@@ -758,11 +1033,11 @@ class SamsungU1FlasherApp:
                     self._post_ui(lambda: self.var_status.set("步骤 3/4：正在校验四件套 MD5 完整性..."))
                     self._post_ui(lambda: self.progress.configure(mode="indeterminate"))
                     self._post_ui(lambda: self.progress.start(12))
-                    code, _ = self._run_cmd(["verify-md5", *[str(p) for p in fw_files.all_files()]])
+                    code, _ = self._run_samloader(["verify-md5", *[str(p) for p in fw_files.all_files()]])
                     if self._check_cancelled():
                         return
                     if code != 0:
-                        self._post_ui(lambda: self.var_status.set("MD5 校验失败！固件包可能已损坏，请勾选「强制重下」后重试"))
+                        self._post_ui(lambda: self.var_status.set("MD5 校验失败！固件包可能已损坏，请勾选「忽略缓存重下」后重试"))
                         return
 
                 if not flash_after:
@@ -770,7 +1045,6 @@ class SamsungU1FlasherApp:
                     self._post_ui(lambda d=out_dir: self.var_status.set(f"完成！U1 固件已下载并校验就绪：{d}"))
                     return
 
-                # 刷机前在主线程弹窗让用户做最终安全确认
                 confirmed = self._confirm_flash_from_worker(
                     model=model,
                     csc=csc,
@@ -783,17 +1057,15 @@ class SamsungU1FlasherApp:
                     self._post_ui(lambda: self.var_status.set("已取消刷机（固件已保留在本地目录，随时可用「从本地目录直接刷机」）"))
                     return
 
-                self._execute_flash(
-                    fw_files=fw_files,
-                    backend=backend,
-                    auto_reboot=auto_reboot,
-                )
+                self._execute_flash(fw_files=fw_files, backend=backend, auto_reboot=auto_reboot)
             finally:
                 self._post_ui(lambda: self._set_busy(False))
 
         self._start_worker(worker)
 
     def _on_flash_local(self) -> None:
+        if not self.runner:
+            return
         chosen = filedialog.askdirectory(
             title="选择包含 BL/AP/CP/CSC (.tar.md5) 的固件目录",
             initialdir=self.var_save_root.get() or str(app_base_dir()),
@@ -808,8 +1080,7 @@ class SamsungU1FlasherApp:
         if missing:
             messagebox.showerror(
                 "未找到完整四件套",
-                f"目录：{folder}\n\n缺少以下文件：{', '.join(missing)}\n"
-                "请确认目录中包含 BL_、AP_、CP_ 以及对应模式的 CSC_ / HOME_CSC_ 文件。",
+                f"目录：{folder}\n\n缺少以下文件：{', '.join(missing)}",
             )
             return
 
@@ -821,7 +1092,7 @@ class SamsungU1FlasherApp:
             try:
                 if verify_md5:
                     self._post_ui(lambda: self.var_status.set("正在校验本地四件套 MD5 完整性..."))
-                    code, _ = self._run_cmd(["verify-md5", *[str(p) for p in fw_files.all_files()]])
+                    code, _ = self._run_samloader(["verify-md5", *[str(p) for p in fw_files.all_files()]])
                     if self._check_cancelled():
                         return
                     if code != 0:
@@ -840,11 +1111,7 @@ class SamsungU1FlasherApp:
                     self._post_ui(lambda: self.var_status.set("已取消本地刷机"))
                     return
 
-                self._execute_flash(
-                    fw_files=fw_files,
-                    backend=backend,
-                    auto_reboot=auto_reboot,
-                )
+                self._execute_flash(fw_files=fw_files, backend=backend, auto_reboot=auto_reboot)
             finally:
                 self._post_ui(lambda: self._set_busy(False))
 
@@ -867,16 +1134,23 @@ class SamsungU1FlasherApp:
             if use_home_csc
             else "数据模式：CSC（将清空手机全部数据！请确认已提前做好备份）"
         )
-        ver_line = (
-            f"目标版本：{ver_info.pda}（BL位：{ver_info.bl_display}）\n"
-            if ver_info
-            else "目标版本：本地目录四件套\n"
-        )
+        ver_line = f"目标版本：{ver_info.pda}（BL位：{ver_info.bl_display}）\n" if ver_info else "目标版本：本地目录四件套\n"
+        bl_check_line = ""
+        if ver_info and self.connected_adb_info and self.connected_adb_info.bl_decimal is not None:
+            _, bl_msg = compare_bl_levels(
+                self.connected_adb_info.bl_bit,
+                self.connected_adb_info.bl_decimal,
+                ver_info.bl_bit,
+                ver_info.bl_decimal,
+            )
+            bl_check_line = f"自动 BL 比对：{bl_msg}\n"
+
         assert fw_files.bl and fw_files.ap and fw_files.cp and fw_files.csc
         summary = (
             f"即将开始向手机刷入 U1 固件，请逐项核对：\n\n"
             f"目标型号：{model} ({csc})\n"
             f"{ver_line}"
+            f"{bl_check_line}"
             f"{wipe_tip}\n"
             f"USB 后端：{backend}\n\n"
             f"将刷入文件：\n"
@@ -884,7 +1158,7 @@ class SamsungU1FlasherApp:
             f"  • AP : {fw_files.ap.name}\n"
             f"  • CP : {fw_files.cp.name}\n"
             f"  • CSC: {fw_files.csc.name}\n\n"
-            f"点击「是」后程序将等待并识别已进入挖煤模式（Download Mode）的手机立即开刷，刷写期间切勿拔线！"
+            f"点击「是」后程序将等待已进入挖煤模式（Download Mode）的手机立即开刷，刷写期间切勿拔线！"
         )
 
         def ask() -> None:
@@ -895,12 +1169,7 @@ class SamsungU1FlasherApp:
         done_evt.wait()
         return decision["ok"]
 
-    def _execute_flash(
-        self,
-        fw_files: FirmwareFiles,
-        backend: str,
-        auto_reboot: bool,
-    ) -> None:
+    def _execute_flash(self, fw_files: FirmwareFiles, backend: str, auto_reboot: bool) -> None:
         assert fw_files.bl and fw_files.ap and fw_files.cp and fw_files.csc
         self._post_ui(lambda: self.var_status.set("步骤 4/4：正在等待挖煤模式手机连接并刷入 U1 固件（切勿拔线）..."))
         self._post_ui(lambda: self._set_device_badge("等待挖煤设备连接...", False))
@@ -923,7 +1192,7 @@ class SamsungU1FlasherApp:
             flash_args.append("--no-reboot")
 
         self.flashing_now = True
-        code, _ = self._run_cmd(flash_args, track_progress=True)
+        code, _ = self._run_samloader(flash_args, track_progress=True)
         self.flashing_now = False
 
         if self._check_cancelled():
@@ -933,12 +1202,7 @@ class SamsungU1FlasherApp:
             self._post_ui(lambda: self._set_progress(100))
             self._post_ui(lambda: self._set_device_badge("刷机已完成", True))
             self._post_ui(lambda: self.var_status.set("刷机成功！手机正在重启，首次开机耗时 3–5 分钟请耐心等待。"))
-            self._post_ui(
-                lambda: messagebox.showinfo(
-                    "刷机完成",
-                    "U1 固件刷入成功！\n手机重启后首次开机较慢，请耐心等待进入激活向导。",
-                )
-            )
+            self._post_ui(lambda: messagebox.showinfo("刷机完成", "U1 固件刷入成功！手机首次开机较慢请耐心等待。"))
         else:
             self._post_ui(lambda: self.var_status.set("刷机失败，请查看日志（常见原因：BL 版本高于目标包、驱动异常或数据线松动）"))
             self._post_ui(
@@ -948,12 +1212,288 @@ class SamsungU1FlasherApp:
                     "常见排查：\n"
                     "1. 检查手机屏幕红字是否提示 SW REV CHECK FAIL（BL 不可降级）；\n"
                     "2. 尝试切换 USB 后端（vcom / nusb）或更换主板后置 USB 口；\n"
-                    "3. 已下载的四件套已保存在固件目录，也可直接用 Patched Odin 刷入。",
+                    "3. 已下载的四件套保存在固件目录，也可直接拖入 Patched Odin 刷入。",
                 )
             )
 
+    # ========================= 免 Root 工具箱 (Shizuku / ADB) =========================
+
+    def _require_adb_online_serial(self) -> Optional[str]:
+        if not self.adb:
+            self._post_ui(lambda: messagebox.showerror("缺少 ADB", "未找到内置 adb.exe。"))
+            return None
+        info, msg = self.adb.read_device_info()
+        if not info or info.state != "device":
+            self._post_ui(lambda m=msg: self._append_log(f"[ADB] {m}"))
+            self._post_ui(lambda m=msg: self.var_status.set(m))
+            self._post_ui(lambda m=msg: messagebox.showwarning("未连接 ADB 设备", m))
+            return None
+        self._apply_adb_device_info(info)
+        return info.serial
+
+    def _set_shizuku_banner(self, text: str, running: bool) -> None:
+        self.var_shizuku_status.set(f"Shizuku 状态：{text}")
+        self.lbl_shizuku.configure(
+            bg=COLOR_SUCCESS_BG if running else COLOR_WARN_BG,
+            fg=COLOR_SUCCESS if running else COLOR_WARN_FG,
+        )
+
+    def _on_check_shizuku(self) -> None:
+        def worker() -> None:
+            try:
+                self._post_ui(lambda: self.var_status.set("正在检测手机 Shizuku 安装与运行状态..."))
+                serial = self._require_adb_online_serial()
+                if not serial or not self.adb:
+                    return
+                _, running, msg = self.adb.check_shizuku_status(serial)
+                self._post_ui(lambda m=msg, r=running: self._set_shizuku_banner(m, r))
+                self._post_ui(lambda m=msg: self._append_log(f"[Shizuku] {m}"))
+                self._post_ui(lambda m=msg: self.var_status.set(m))
+            finally:
+                self._post_ui(lambda: self._set_busy(False))
+
+        self._start_worker(worker)
+
+    def _on_activate_shizuku(self) -> None:
+        def worker() -> None:
+            try:
+                self._post_ui(lambda: self.var_status.set("正在通过 ADB 一键激活 Shizuku 服务..."))
+                serial = self._require_adb_online_serial()
+                if not serial or not self.adb:
+                    return
+                ok, msg = self.adb.activate_shizuku(
+                    serial,
+                    on_line=lambda line, is_cr: self._post_ui(lambda l=line, cr=is_cr: self._append_log(l, replace_last=cr)),
+                )
+                self._post_ui(lambda m=msg, r=ok: self._set_shizuku_banner(m, r))
+                self._post_ui(lambda m=msg: self._append_log(f"[Shizuku] {m}"))
+                self._post_ui(lambda m=msg: self.var_status.set(m))
+                if ok:
+                    self._post_ui(lambda m=msg: messagebox.showinfo("Shizuku 激活成功", f"{m}\n\n现在可以拔掉数据线正常使用了（重启手机前持续有效）。"))
+                else:
+                    self._post_ui(lambda m=msg: messagebox.showwarning("Shizuku 未激活", m))
+            finally:
+                self._post_ui(lambda: self._set_busy(False))
+
+        self._start_worker(worker)
+
+    def _on_enable_tcpip(self) -> None:
+        def worker() -> None:
+            try:
+                self._post_ui(lambda: self.var_status.set("正在开启无线 ADB 调试端口 (5555)..."))
+                serial = self._require_adb_online_serial()
+                if not serial:
+                    return
+                code, _ = self._run_adb(["-s", serial, "tcpip", "5555"])
+                if code == 0:
+                    self._post_ui(lambda: self.var_status.set("已开启无线 ADB (端口 5555)，同局域网下可用 adb connect <手机IP>:5555 连接"))
+                else:
+                    self._post_ui(lambda: self.var_status.set("开启无线 ADB 失败，请查看日志"))
+            finally:
+                self._post_ui(lambda: self._set_busy(False))
+
+        self._start_worker(worker)
+
+    def _on_inspect_csc(self) -> None:
+        props = [
+            "ro.product.model",
+            "ro.build.PDA",
+            "ro.bootloader",
+            "ro.build.display.id",
+            "ro.build.version.release",
+            "ro.build.version.security_patch",
+            "ro.csc.sales_code",
+            "persist.omc.sales_code",
+            "ro.csc.omcnw_code",
+            "ro.boot.carrierid",
+            "mdc.sys.omc_etcpath",
+            "gsm.sim.operator.alpha",
+            "gsm.operator.alpha",
+        ]
+
+        def worker() -> None:
+            try:
+                self._post_ui(lambda: self.var_status.set("正在读取 CSC / 运营商与系统属性..."))
+                serial = self._require_adb_online_serial()
+                if not serial or not self.adb:
+                    return
+                self._post_ui(lambda: self._append_log("=== 手机 CSC / 运营商与固件属性 ==="))
+                for prop in props:
+                    val = self.adb._getprop(serial, prop)
+                    if val:
+                        self._post_ui(lambda p=prop, v=val: self._append_log(f"  {p} = {v}"))
+                self._post_ui(lambda: self.var_status.set("CSC 与运营商属性读取完成，请查看底部日志"))
+            finally:
+                self._post_ui(lambda: self._set_busy(False))
+
+        self._start_worker(worker)
+
+    def _on_export_device_snapshot(self) -> None:
+        def worker() -> None:
+            try:
+                self._post_ui(lambda: self.var_status.set("正在导出设备软硬件信息快照..."))
+                serial = self._require_adb_online_serial()
+                if not serial:
+                    return
+                code, out = self._run_adb(["-s", serial, "shell", "getprop"], timeout=25)
+                if code != 0:
+                    self._post_ui(lambda: self.var_status.set("导出失败，请查看日志"))
+                    return
+                model_tag = (self.connected_adb_info.model if self.connected_adb_info else "Samsung") or "Samsung"
+                ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+                out_path = app_base_dir() / f"device_snapshot_{model_tag}_{ts}.txt"
+                out_path.write_text(out, encoding="utf-8")
+                self._post_ui(lambda p=out_path: self._append_log(f"设备完整属性快照已保存：{p}"))
+                self._post_ui(lambda p=out_path: self.var_status.set(f"快照已导出：{p}"))
+            finally:
+                self._post_ui(lambda: self._set_busy(False))
+
+        self._start_worker(worker)
+
+    def _on_install_apk(self) -> None:
+        apk = filedialog.askopenfilename(title="选择要安装的 APK 文件", filetypes=[("Android 应用安装包", "*.apk")])
+        if not apk:
+            return
+
+        def worker() -> None:
+            try:
+                self._post_ui(lambda: self.var_status.set(f"正在安装 APK：{Path(apk).name}..."))
+                serial = self._require_adb_online_serial()
+                if not serial:
+                    return
+                code, _ = self._run_adb(["-s", serial, "install", "-r", apk], timeout=120)
+                if code == 0:
+                    self._post_ui(lambda: self.var_status.set(f"APK 安装成功：{Path(apk).name}"))
+                else:
+                    self._post_ui(lambda: self.var_status.set("APK 安装失败，请查看日志"))
+            finally:
+                self._post_ui(lambda: self._set_busy(False))
+
+        self._start_worker(worker)
+
+    def _on_set_anim_scale(self, scale: str) -> None:
+        def worker() -> None:
+            try:
+                self._post_ui(lambda: self.var_status.set(f"正在调整系统动画倍率为 {scale}x..."))
+                serial = self._require_adb_online_serial()
+                if not serial:
+                    return
+                ok_all = True
+                for key in ("window_animation_scale", "transition_animation_scale", "animator_duration_scale"):
+                    c, _ = self._run_adb(["-s", serial, "shell", "settings", "put", "global", key, scale])
+                    ok_all = ok_all and (c == 0)
+                self._post_ui(
+                    lambda: self.var_status.set(f"动画倍率已设置为 {scale}x（即时生效）" if ok_all else "部分动画参数设置失败")
+                )
+            finally:
+                self._post_ui(lambda: self._set_busy(False))
+
+        self._start_worker(worker)
+
+    def _on_adb_reboot(self, mode: str) -> None:
+        label = {"": "普通重启", "recovery": "重启到 Recovery", "download": "重启到挖煤模式 (Download Mode)"}.get(mode, mode)
+        if not messagebox.askyesno("确认重启", f"确定通过 ADB 将已连接手机执行「{label}」吗？"):
+            return
+
+        def worker() -> None:
+            try:
+                self._post_ui(lambda: self.var_status.set(f"正在执行 ADB {label}..."))
+                serial = self._require_adb_online_serial()
+                if not serial:
+                    return
+                args = ["-s", serial, "reboot"] + ([mode] if mode else [])
+                code, _ = self._run_adb(args, timeout=20)
+                if code == 0:
+                    self._post_ui(lambda: self.var_status.set(f"已发送「{label}」指令，请留意手机屏幕变化"))
+                else:
+                    self._post_ui(lambda: self.var_status.set(f"ADB {label} 失败，请查看日志"))
+            finally:
+                self._post_ui(lambda: self._set_busy(False))
+
+        self._start_worker(worker)
+
+    def _on_disable_pkg(self) -> None:
+        pkg = self.var_pkg_name.get().strip()
+        if not pkg or " " in pkg:
+            messagebox.showwarning("包名无效", "请输入合法的 Android 应用包名，例如 com.example.app")
+            return
+        if not messagebox.askyesno("停用确认", f"将对当前用户安全停用（冻结）以下应用：\n{pkg}\n\n（不会删除系统分区，随时可点「恢复」找回）"):
+            return
+
+        def worker() -> None:
+            try:
+                self._post_ui(lambda: self.var_status.set(f"正在停用应用：{pkg}..."))
+                serial = self._require_adb_online_serial()
+                if not serial:
+                    return
+                code, _ = self._run_adb(["-s", serial, "shell", "pm", "disable-user", "--user", "0", pkg])
+                self._post_ui(lambda: self.var_status.set(f"已停用：{pkg}" if code == 0 else f"停用失败：{pkg}"))
+            finally:
+                self._post_ui(lambda: self._set_busy(False))
+
+        self._start_worker(worker)
+
+    def _on_enable_pkg(self) -> None:
+        pkg = self.var_pkg_name.get().strip()
+        if not pkg or " " in pkg:
+            messagebox.showwarning("包名无效", "请输入要恢复的 Android 应用包名。")
+            return
+
+        def worker() -> None:
+            try:
+                self._post_ui(lambda: self.var_status.set(f"正在恢复应用：{pkg}..."))
+                serial = self._require_adb_online_serial()
+                if not serial:
+                    return
+                code, _ = self._run_adb(["-s", serial, "shell", "pm", "enable", pkg])
+                self._post_ui(lambda: self.var_status.set(f"已恢复：{pkg}" if code == 0 else f"恢复失败：{pkg}"))
+            finally:
+                self._post_ui(lambda: self._set_busy(False))
+
+        self._start_worker(worker)
+
+    def _on_list_pkgs(self, flag: str) -> None:
+        title = "已停用应用列表" if flag == "-d" else "第三方应用列表"
+
+        def worker() -> None:
+            try:
+                self._post_ui(lambda: self.var_status.set(f"正在获取{title}..."))
+                serial = self._require_adb_online_serial()
+                if not serial:
+                    return
+                self._post_ui(lambda: self._append_log(f"=== {title} ==="))
+                code, _ = self._run_adb(["-s", serial, "shell", "pm", "list", "packages", flag], timeout=25)
+                self._post_ui(lambda: self.var_status.set(f"{title}已输出到日志" if code == 0 else f"获取{title}失败"))
+            finally:
+                self._post_ui(lambda: self._set_busy(False))
+
+        self._start_worker(worker)
+
+    def _on_run_custom_shell(self) -> None:
+        raw = self.var_custom_adb.get().strip()
+        if not raw:
+            return
+        try:
+            parts = shlex.split(raw)
+        except ValueError as exc:
+            messagebox.showwarning("命令语法错误", str(exc))
+            return
+
+        def worker() -> None:
+            try:
+                self._post_ui(lambda: self.var_status.set(f"正在执行 adb shell {raw}..."))
+                serial = self._require_adb_online_serial()
+                if not serial:
+                    return
+                code, _ = self._run_adb(["-s", serial, "shell", *parts], timeout=30)
+                self._post_ui(lambda: self.var_status.set("命令执行完成" if code == 0 else f"命令退出码：{code}"))
+            finally:
+                self._post_ui(lambda: self._set_busy(False))
+
+        self._start_worker(worker)
+
     def _check_cancelled(self) -> bool:
-        if self.runner and self.runner.is_cancelled:
+        if (self.runner and self.runner.is_cancelled) or (self.adb and self.adb.is_cancelled):
             self._post_ui(lambda: self.var_status.set("任务已被用户停止"))
             return True
         return False
@@ -964,6 +1504,8 @@ class SamsungU1FlasherApp:
                 return
             if self.runner:
                 self.runner.cancel()
+            if self.adb:
+                self.adb.cancel()
         self.root.destroy()
 
 
