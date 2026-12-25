@@ -1,0 +1,7 @@
+.venv/
+build/
+firmware/
+__pycache__/
+*.pyc
+*.spec
+bin/samloader.exe
