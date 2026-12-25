@@ -9,6 +9,7 @@ ADB 自动读机、Shizuku 一键激活及免 Root ADB 工具能力。
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import re
@@ -122,6 +123,136 @@ def format_bytes(num_bytes: int) -> str:
         return f"{gb:.2f} GB"
     mb = num_bytes / (1024 ** 2)
     return f"{mb:.1f} MB"
+
+
+def format_speed(bytes_per_sec: float) -> str:
+    """将下载速率（字节/秒）格式化为易读单位。"""
+    if bytes_per_sec <= 0:
+        return "0 MB/s"
+    mb = bytes_per_sec / (1024 ** 2)
+    if mb >= 0.1:
+        return f"{mb:.1f} MB/s"
+    kb = bytes_per_sec / 1024
+    if kb >= 1:
+        return f"{kb:.0f} KB/s"
+    return f"{bytes_per_sec:.0f} B/s"
+
+
+def format_duration(seconds: float) -> str:
+    """将秒数格式化为 MM:SS（超 1 小时为 HH:MM:SS）。"""
+    total = max(0, int(seconds))
+    mins, secs = divmod(total, 60)
+    hours, mins = divmod(mins, 60)
+    if hours > 0:
+        return f"{hours:02d}:{mins:02d}:{secs:02d}"
+    return f"{mins:02d}:{secs:02d}"
+
+
+class _WinIoCounters(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_uint64),
+        ("WriteOperationCount", ctypes.c_uint64),
+        ("OtherOperationCount", ctypes.c_uint64),
+        ("ReadTransferCount", ctypes.c_uint64),
+        ("WriteTransferCount", ctypes.c_uint64),
+        ("OtherTransferCount", ctypes.c_uint64),
+    ]
+
+
+_WIN_KERNEL32 = None
+
+
+def _get_win_kernel32():
+    global _WIN_KERNEL32
+    if _WIN_KERNEL32 is None:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.GetProcessIoCounters.argtypes = [ctypes.c_void_p, ctypes.POINTER(_WinIoCounters)]
+        k32.GetProcessIoCounters.restype = ctypes.c_int
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = ctypes.c_int
+        _WIN_KERNEL32 = k32
+    return _WIN_KERNEL32
+
+
+def get_process_io_bytes(pid: int) -> Optional[tuple[int, int]]:
+    """只读查询 Windows 子进程累计 I/O 字节数 (read_bytes, write_bytes)，用于估算校验与刷写进度。"""
+    if os.name != "nt" or pid <= 0:
+        return None
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    try:
+        kernel32 = _get_win_kernel32()
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, int(pid))
+    except Exception:
+        return None
+    if not handle:
+        return None
+    try:
+        counters = _WinIoCounters()
+        ok = kernel32.GetProcessIoCounters(handle, ctypes.byref(counters))
+        if not ok:
+            return None
+        return int(counters.ReadTransferCount), int(counters.WriteTransferCount)
+    except Exception:
+        return None
+    finally:
+        try:
+            kernel32.CloseHandle(handle)
+        except Exception:
+            pass
+
+
+@dataclass
+class DownloadProgressSnapshot:
+    """下载目录实时文件进度快照。"""
+
+    completed_files: List[tuple[str, str, int]] = field(default_factory=list)
+    active_parts: List[tuple[str, str, int]] = field(default_factory=list)
+    total_bytes: int = 0
+
+
+def _firmware_component_tag(filename: str) -> str:
+    upper = filename.upper()
+    for prefix in ("HOME_CSC_", "CSC_", "BL_", "AP_", "CP_", "USERDATA_"):
+        if upper.startswith(prefix):
+            return prefix.rstrip("_")
+    return filename.split("_", 1)[0] or filename
+
+
+def scan_download_progress(folder: Path) -> DownloadProgressSnapshot:
+    """扫描 samloader 下载目录中的已完成包与写入中的 .part 文件大小。"""
+    snap = DownloadProgressSnapshot()
+    if not folder.exists() or not folder.is_dir():
+        return snap
+    try:
+        entries = list(os.scandir(folder))
+    except OSError:
+        return snap
+
+    for entry in entries:
+        try:
+            if not entry.is_file():
+                continue
+            name = entry.name
+            lower = name.lower()
+            if lower.endswith(".part.meta") or lower.endswith(".meta"):
+                continue
+            size = entry.stat().st_size
+        except OSError:
+            continue
+
+        tag = _firmware_component_tag(name)
+        if lower.endswith(".part"):
+            snap.active_parts.append((tag, name, size))
+            snap.total_bytes += size
+        elif lower.endswith(".tar.md5") or lower.endswith(".tar") or lower.endswith(".zip"):
+            snap.completed_files.append((tag, name, size))
+            snap.total_bytes += size
+
+    snap.completed_files.sort(key=lambda item: item[1])
+    snap.active_parts.sort(key=lambda item: item[2], reverse=True)
+    return snap
 
 
 def clear_firmware_cache(folder: Path) -> tuple[int, int]:
@@ -830,6 +961,49 @@ def parse_detect_json(output: str) -> Optional[dict]:
         return None
 
 
+def extract_detect_device_info(info: Optional[dict]) -> tuple[str, str]:
+    """兼容 samloader 不同版本 detect --json 字段，返回 (型号, 序列号或端口)。"""
+    if not isinstance(info, dict):
+        return "", ""
+    model = str(info.get("modelName") or info.get("model") or info.get("product") or "").strip()
+    detail = str(info.get("serialNumber") or info.get("port") or info.get("path") or "").strip()
+    return model, detail
+
+
+def explain_samloader_flash_line(line: str) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """将 samloader flash 输出行映射为 (阶段标识, 中文状态提示, 可选一次性说明日志)。"""
+    text = (line or "").strip()
+    lower = text.lower()
+    if not text or lower.startswith("error"):
+        return None, None, None
+    if "initializing protocol" in lower:
+        return "handshake", "正在与手机挖煤模式握手...", None
+    if "protocol initialization successful" in lower:
+        return "handshake", "挖煤握手成功，正在建立刷机通道...", None
+    if "beginning session" in lower or "take up to 2 minutes" in lower:
+        return "handshake", "正在建立刷机会话（部分机型等待响应需 1~2 分钟，属正常现象）", None
+    if "session begun" in lower:
+        return "pit", "刷机会话已建立，准备写入分区表...", None
+    if "flashing pit" in lower:
+        return "pit", "正在写入 PIT 分区表...", None
+    if "pit flash successful" in lower:
+        return "pit", "PIT 分区表写入成功，正在读取设备分区信息...", None
+    if "downloading device's pit" in lower:
+        return "flashing", "正在核对设备分区表并开始刷入系统分区...", None
+    if "skipping orphan file" in lower:
+        note = (
+            "[说明] 跳过官方固件包内 meta-data / fota.zip 等非分区元数据属于完全正常现象（Odin 同样如此）；"
+            "接下来将依次写入系统大分区（AP 中的 super.img 约 8~9 GB，耗时约 2~5 分钟），"
+            "可同步查看手机屏幕进度条，全程切勿拔线。"
+        )
+        return "flashing", "已自动跳过官方包元数据，正在刷入系统分区...", note
+    if "ending session" in lower or "rebooting" in lower:
+        return "finishing", "分区写入完成，正在结束会话并重启手机...", None
+    if any(k in lower for k in ("flashing ", "uploading ", "sending ")):
+        return "flashing", f"正在刷入：{text}", None
+    return None, None, None
+
+
 def inspect_windows_samsung_drivers() -> DriverCheckResult:
     """通过 Windows CIM 查询当前已连接的三星 USB/Modem/ADB 设备与驱动状态。"""
     res = DriverCheckResult()
@@ -899,6 +1073,14 @@ class SubprocessRunner:
         with self._lock:
             return self._cancelled
 
+    @property
+    def current_pid(self) -> Optional[int]:
+        with self._lock:
+            proc = self._current_proc
+            if proc is not None and proc.poll() is None:
+                return proc.pid
+            return None
+
     def cancel(self) -> bool:
         """终止当前正在执行的子进程。"""
         with self._lock:
@@ -953,6 +1135,25 @@ class SubprocessRunner:
 
         collected_lines: List[str] = []
         buffer = bytearray()
+        # 兼容 Windows 的 \r\n 及 adb shell 的 \r\r\n 换行，同时保留裸 \r 进度条覆盖行为
+        pending_cr_text: Optional[str] = None
+        saw_cr = False
+
+        def emit_line(text: str, is_cr: bool) -> None:
+            if not text:
+                return
+            if not is_cr:
+                collected_lines.append(text)
+            if on_line:
+                on_line(text, is_cr)
+            if on_progress:
+                m = PERCENT_RE.search(text)
+                if m:
+                    try:
+                        pct = max(0.0, min(100.0, float(m.group(1))))
+                        on_progress(pct)
+                    except ValueError:
+                        pass
 
         try:
             assert proc.stdout is not None
@@ -961,32 +1162,33 @@ class SubprocessRunner:
                 if not chunk:
                     break
                 for byte in chunk:
-                    if byte in (10, 13):  # \n or \r
-                        is_cr = byte == 13
+                    if saw_cr:
+                        if byte == 13:
+                            continue
+                        saw_cr = False
+                        cr_text = pending_cr_text or ""
+                        pending_cr_text = None
+                        if byte == 10:
+                            emit_line(cr_text, is_cr=False)
+                            continue
+                        emit_line(cr_text, is_cr=True)
+
+                    if byte == 13:
+                        pending_cr_text = strip_ansi(buffer.decode("utf-8", errors="replace")).strip()
+                        buffer.clear()
+                        saw_cr = True
+                    elif byte == 10:
                         text = strip_ansi(buffer.decode("utf-8", errors="replace")).strip()
                         buffer.clear()
-                        if text:
-                            if not is_cr:
-                                collected_lines.append(text)
-                            if on_line:
-                                on_line(text, is_cr)
-                            if on_progress:
-                                m = PERCENT_RE.search(text)
-                                if m:
-                                    try:
-                                        pct = max(0.0, min(100.0, float(m.group(1))))
-                                        on_progress(pct)
-                                    except ValueError:
-                                        pass
+                        emit_line(text, is_cr=False)
                     else:
                         buffer.append(byte)
 
+            if saw_cr and pending_cr_text:
+                emit_line(pending_cr_text, is_cr=False)
             if buffer:
                 tail = strip_ansi(buffer.decode("utf-8", errors="replace")).strip()
-                if tail:
-                    collected_lines.append(tail)
-                    if on_line:
-                        on_line(tail, False)
+                emit_line(tail, is_cr=False)
 
             returncode = proc.wait()
             return returncode, "\n".join(collected_lines)

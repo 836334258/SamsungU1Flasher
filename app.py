@@ -8,8 +8,10 @@ import os
 import queue
 import shlex
 import threading
+import time
 import tkinter as tk
 import webbrowser
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
@@ -31,9 +33,14 @@ from core import (
     clear_firmware_cache,
     compare_bl_levels,
     evaluate_flash_safety,
+    explain_samloader_flash_line,
     extract_csc_code,
+    extract_detect_device_info,
     find_firmware_files,
     format_bytes,
+    format_duration,
+    format_speed,
+    get_process_io_bytes,
     inspect_windows_samsung_drivers,
     load_backup_profile,
     locate_adb_exe,
@@ -44,6 +51,7 @@ from core import (
     parse_detect_json,
     parse_firmware_versions,
     save_backup_profile,
+    scan_download_progress,
     update_profile_pit_path,
     validate_hardware_compatibility,
 )
@@ -92,8 +100,7 @@ class SamsungU1FlasherApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title(f"{APP_TITLE} {APP_VERSION}")
-        self.root.geometry("1020x860")
-        self.root.minsize(930, 750)
+        self._apply_dpi_aware_geometry()
         self.root.configure(bg=COLOR_BG)
         icon_path = locate_app_icon()
         if icon_path:
@@ -157,6 +164,21 @@ class SamsungU1FlasherApp:
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(50, self._drain_ui_queue)
 
+    def _apply_dpi_aware_geometry(self) -> None:
+        """按 Windows 实际 DPI 缩放计算窗口宽高并限制在屏幕可见区内，避免高分屏裁切按钮与底部日志区。"""
+        try:
+            dpi_scale = max(1.0, float(self.root.winfo_fpixels("1i")) / 96.0)
+        except Exception:
+            dpi_scale = 1.0
+        sw = max(800, self.root.winfo_screenwidth())
+        sh = max(600, self.root.winfo_screenheight())
+        win_w = min(int(1080 * dpi_scale), max(800, sw - 60))
+        win_h = min(int(920 * dpi_scale), max(600, sh - 80))
+        pos_x = max(16, (sw - win_w) // 2)
+        pos_y = max(8, (sh - win_h) // 2)
+        self.root.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
+        self.root.minsize(min(int(940 * dpi_scale), max(760, sw - 80)), min(int(760 * dpi_scale), max(560, sh - 100)))
+
     def _setup_styles(self) -> None:
         style = ttk.Style(self.root)
         try:
@@ -185,9 +207,8 @@ class SamsungU1FlasherApp:
 
     def _build_ui(self) -> None:
         # 顶部标题栏
-        header = tk.Frame(self.root, bg=COLOR_PRIMARY, height=56)
+        header = tk.Frame(self.root, bg=COLOR_PRIMARY)
         header.pack(fill="x")
-        header.pack_propagate(False)
 
         tk.Label(
             header,
@@ -195,7 +216,7 @@ class SamsungU1FlasherApp:
             bg=COLOR_PRIMARY,
             fg="#FFFFFF",
             font=("Microsoft YaHei UI", 13, "bold"),
-        ).pack(side="left", padx=16, pady=(10, 0), anchor="n")
+        ).pack(side="left", padx=16, pady=10)
 
         tk.Label(
             header,
@@ -203,7 +224,7 @@ class SamsungU1FlasherApp:
             bg=COLOR_PRIMARY,
             fg="#CBD5E1",
             font=("Microsoft YaHei UI", 9),
-        ).pack(side="left", padx=(6, 0), pady=(15, 0), anchor="n")
+        ).pack(side="left", padx=(6, 0), pady=12)
 
         self.lbl_device_badge = tk.Label(
             header,
@@ -214,7 +235,7 @@ class SamsungU1FlasherApp:
             padx=10,
             pady=4,
         )
-        self.lbl_device_badge.pack(side="right", padx=14, pady=13)
+        self.lbl_device_badge.pack(side="right", padx=14, pady=10)
 
         main = tk.Frame(self.root, bg=COLOR_BG)
         main.pack(fill="both", expand=True, padx=12, pady=10)
@@ -876,11 +897,8 @@ class SamsungU1FlasherApp:
                     code, out = self._run_samloader(["--usb-backend", backend, "detect", "--json"])
                     if code == 0:
                         parsed = parse_detect_json(out)
-                        detail = ""
-                        if parsed:
-                            detail = " / ".join(
-                                str(x) for x in (parsed.get("model") or parsed.get("product"), parsed.get("port") or parsed.get("path")) if x
-                            )
+                        dl_model, dl_serial = extract_detect_device_info(parsed)
+                        detail = " / ".join(x for x in (dl_model, dl_serial) if x)
                         badge_text = f"挖煤已连：{detail}" if detail else "挖煤模式已连接"
                         badge_ok = True
                         self._post_ui(lambda t=badge_text: self._append_log(f"[挖煤检测] {t}"))
@@ -947,13 +965,9 @@ class SamsungU1FlasherApp:
                 code, out = self._run_samloader(["--usb-backend", backend, "detect", "--json"])
                 if code == 0:
                     info = parse_detect_json(out)
-                    summary = "已连接挖煤设备"
-                    if info:
-                        detail = " / ".join(
-                            str(x) for x in (info.get("model") or info.get("product"), info.get("port") or info.get("path")) if x
-                        )
-                        if detail:
-                            summary = f"挖煤已连：{detail}"
+                    dl_model, dl_serial = extract_detect_device_info(info)
+                    detail = " / ".join(x for x in (dl_model, dl_serial) if x)
+                    summary = f"挖煤已连：{detail}" if detail else "已连接挖煤设备"
                     self._post_ui(lambda s=summary: self._set_device_badge(s, True))
                     self._post_ui(lambda s=summary: self.var_status.set(f"设备检测成功：{s}"))
                 else:
@@ -1293,7 +1307,19 @@ class SamsungU1FlasherApp:
                     if force_redownload:
                         dl_args.append("-f")
 
-                    code, _ = self._run_samloader(dl_args, track_progress=True)
+                    dl_stop = threading.Event()
+                    dl_monitor = self._start_download_monitor(
+                        out_dir=out_dir,
+                        stop_event=dl_stop,
+                        model=model,
+                        pda=ver_info.pda,
+                        total_parts=len(select_keys.split(",")),
+                    )
+                    try:
+                        code, _ = self._run_samloader(dl_args, track_progress=True)
+                    finally:
+                        dl_stop.set()
+                        dl_monitor.join(timeout=2.0)
                     if self._check_cancelled():
                         return
                     if code != 0:
@@ -1311,10 +1337,7 @@ class SamsungU1FlasherApp:
 
                 # 步骤 3：MD5 校验
                 if verify_md5:
-                    self._post_ui(lambda: self.var_status.set("步骤 3/4：正在校验四件套 MD5 完整性..."))
-                    self._post_ui(lambda: self.progress.configure(mode="indeterminate"))
-                    self._post_ui(lambda: self.progress.start(12))
-                    code, _ = self._run_samloader(["verify-md5", *[str(p) for p in fw_files.all_files()]])
+                    code = self._run_verify_md5_with_progress(fw_files, step_prefix="步骤 3/4")
                     if self._check_cancelled():
                         return
                     if code != 0:
@@ -1374,6 +1397,148 @@ class SamsungU1FlasherApp:
 
         self._start_worker(worker)
 
+    def _start_download_monitor(
+        self,
+        out_dir: Path,
+        stop_event: threading.Event,
+        model: str,
+        pda: str,
+        total_parts: int,
+    ) -> threading.Thread:
+        """轮询下载目录中的 .tar.md5/.part 文件大小，在非终端管道模式下实时展示进度与速率。"""
+
+        def monitor() -> None:
+            started_at = time.monotonic()
+            initial = scan_download_progress(out_dir)
+            announced_done = {name for _, name, _ in initial.completed_files}
+            samples: deque[tuple[float, int]] = deque([(started_at, initial.total_bytes)], maxlen=6)
+
+            while not stop_event.wait(0.5):
+                snap = scan_download_progress(out_dir)
+                now = time.monotonic()
+                elapsed = format_duration(now - started_at)
+
+                if samples and snap.total_bytes < samples[-1][1]:
+                    samples.clear()
+                samples.append((now, snap.total_bytes))
+
+                speed_bps = 0.0
+                if len(samples) >= 2:
+                    dt = samples[-1][0] - samples[0][0]
+                    db = samples[-1][1] - samples[0][1]
+                    if dt > 0 and db > 0:
+                        speed_bps = db / dt
+
+                current_done_names = {name for _, name, _ in snap.completed_files}
+                announced_done &= current_done_names
+                for tag, name, size in snap.completed_files:
+                    if name not in announced_done:
+                        announced_done.add(name)
+                        msg = f"[下载完成] {tag} ({format_bytes(size)}) — {name}"
+                        self._post_ui(lambda m=msg: self._append_log(m))
+
+                done_cnt = len(snap.completed_files)
+                total_str = format_bytes(snap.total_bytes)
+                speed_str = format_speed(speed_bps)
+
+                if snap.active_parts:
+                    cur_tag, _, cur_size = snap.active_parts[0]
+                    status_text = (
+                        f"步骤 2/4：下载中 [{done_cnt}/{total_parts} 完成] "
+                        f"当前 {cur_tag} ({format_bytes(cur_size)}) | 合计 {total_str} | 速度 {speed_str} | 已耗时 {elapsed}"
+                    )
+                elif done_cnt > 0:
+                    done_tags = "/".join(tag for tag, _, _ in snap.completed_files)
+                    tail = "正在收尾..." if done_cnt >= total_parts else f"速度 {speed_str}"
+                    status_text = (
+                        f"步骤 2/4：下载中 [{done_cnt}/{total_parts} 完成: {done_tags}] "
+                        f"| 合计 {total_str} | {tail} | 已耗时 {elapsed}"
+                    )
+                else:
+                    status_text = f"步骤 2/4：正在连接服务器并准备下载 {model} ({pda})... | 已耗时 {elapsed}"
+
+                self._post_ui(lambda s=status_text: self.var_status.set(s))
+                if snap.total_bytes > 0:
+                    active_hint = (
+                        f" | 当前 {snap.active_parts[0][0]} ({format_bytes(snap.active_parts[0][2])})"
+                        if snap.active_parts
+                        else ""
+                    )
+                    log_line = (
+                        f"[下载进度] {done_cnt}/{total_parts} 完成 | 合计 {total_str} | 速度 {speed_str}{active_hint} | 已耗时 {elapsed}"
+                    )
+                    self._post_ui(lambda l=log_line: self._append_log(l, replace_last=True))
+
+        thread = threading.Thread(target=monitor, daemon=True)
+        thread.start()
+        return thread
+
+    def _run_verify_md5_with_progress(self, fw_files: FirmwareFiles, step_prefix: str) -> int:
+        """执行 samloader verify-md5，并通过进程 I/O 读取字节数实时展示校验进度与耗时。"""
+        files = fw_files.all_files()
+        total_bytes = 0
+        for path in files:
+            try:
+                total_bytes += path.stat().st_size
+            except OSError:
+                pass
+        total_str = format_bytes(total_bytes)
+        self._post_ui(lambda: self.var_status.set(f"{step_prefix}：正在校验四件套 MD5 完整性（共 {total_str}）..."))
+        self._post_ui(lambda: self._append_log(f"[MD5 校验] 开始校验 {len(files)} 个固件包（共 {total_str}）..."))
+        self._post_ui(lambda: self.progress.configure(mode="indeterminate"))
+        self._post_ui(lambda: self.progress.start(12))
+
+        stop_evt = threading.Event()
+        started_at = time.monotonic()
+
+        def monitor() -> None:
+            samples: deque[tuple[float, int]] = deque(maxlen=6)
+            while not stop_evt.wait(0.5):
+                now = time.monotonic()
+                elapsed = format_duration(now - started_at)
+                pid = self.runner.current_pid if self.runner else None
+                io = get_process_io_bytes(pid) if pid else None
+                if io and total_bytes > 0 and io[0] > 0:
+                    read_bytes = min(io[0], total_bytes)
+                    samples.append((now, io[0]))
+                    speed_bps = 0.0
+                    if len(samples) >= 2:
+                        dt = samples[-1][0] - samples[0][0]
+                        db = samples[-1][1] - samples[0][1]
+                        if dt > 0 and db > 0:
+                            speed_bps = db / dt
+                    pct = min(99.0, (io[0] / total_bytes) * 100.0)
+                    speed_str = format_speed(speed_bps)
+                    status_text = (
+                        f"{step_prefix}：MD5 校验中 {pct:.0f}% ({format_bytes(read_bytes)} / {total_str}) "
+                        f"| 速率 {speed_str} | 已耗时 {elapsed}"
+                    )
+                    log_line = (
+                        f"[MD5 进度] {pct:.0f}% | 已读 {format_bytes(read_bytes)} / {total_str} "
+                        f"| 速率 {speed_str} | 已耗时 {elapsed}"
+                    )
+                    self._post_ui(lambda p=pct: self._set_progress(p))
+                    self._post_ui(lambda s=status_text: self.var_status.set(s))
+                    self._post_ui(lambda l=log_line: self._append_log(l, replace_last=True))
+                else:
+                    self._post_ui(
+                        lambda e=elapsed: self.var_status.set(f"{step_prefix}：正在校验四件套 MD5 完整性（共 {total_str}）| 已耗时 {e}")
+                    )
+
+        mon_thread = threading.Thread(target=monitor, daemon=True)
+        mon_thread.start()
+        try:
+            code, _ = self._run_samloader(["verify-md5", *[str(p) for p in files]])
+        finally:
+            stop_evt.set()
+            mon_thread.join(timeout=1.5)
+
+        if code == 0 and not self._check_cancelled():
+            elapsed = format_duration(time.monotonic() - started_at)
+            self._post_ui(lambda: self._set_progress(100))
+            self._post_ui(lambda e=elapsed: self._append_log(f"[MD5 校验] 四件套完整性校验通过（耗时 {e}）。"))
+        return code
+
     def _on_flash_local(self) -> None:
         if not self.runner:
             return
@@ -1399,8 +1564,7 @@ class SamsungU1FlasherApp:
         def worker() -> None:
             try:
                 if verify_md5:
-                    self._post_ui(lambda: self.var_status.set("正在校验本地四件套 MD5 完整性..."))
-                    code, _ = self._run_samloader(["verify-md5", *[str(p) for p in fw_files.all_files()]])
+                    code = self._run_verify_md5_with_progress(fw_files, step_prefix="本地刷前校验")
                     if self._check_cancelled():
                         return
                     if code != 0:
@@ -1488,7 +1652,7 @@ class SamsungU1FlasherApp:
             d_code, d_out = self._run_samloader(["--usb-backend", backend, "detect", "--json"])
             if d_code == 0:
                 d_info = parse_detect_json(d_out)
-                dl_model = str((d_info or {}).get("model") or "").strip()
+                dl_model, _ = extract_detect_device_info(d_info)
                 if dl_model:
                     compat, _, msg = validate_hardware_compatibility(dl_model, target_model)
                     if not compat:
@@ -1497,14 +1661,26 @@ class SamsungU1FlasherApp:
                         self._post_ui(lambda m=msg: messagebox.showerror("挖煤机型不匹配拦截", m))
                         return
 
-        self._post_ui(lambda: self.var_status.set("步骤 4/4：正在等待挖煤设备连接并刷入固件（切勿拔线 / 切勿断电）..."))
-        self._post_ui(lambda: self._set_device_badge("等待挖煤并刷写中...", False))
+        total_fw_bytes = 0
+        for p in fw_files.all_files():
+            try:
+                total_fw_bytes += p.stat().st_size
+            except OSError:
+                pass
+        total_fw_str = format_bytes(total_fw_bytes)
 
+        self._post_ui(lambda: self.var_status.set(f"步骤 4/4：正在等待挖煤设备连接并刷入固件（共 {total_fw_str}，切勿拔线）..."))
+        self._post_ui(lambda: self._set_device_badge("等待挖煤并刷写中...", False))
+        self._post_ui(lambda: self.progress.configure(mode="indeterminate"))
+        self._post_ui(lambda: self.progress.start(12))
+
+        # 界面已完成刷前最终确认，传递 --force 允许非交互管道模式刷入含 userdata 的 CSC 包
         flash_args = [
             "--usb-backend",
             backend,
             "flash",
             "--wait",
+            "--force",
             "-b",
             str(fw_files.bl),
             "-a",
@@ -1519,21 +1695,96 @@ class SamsungU1FlasherApp:
 
         self.flashing_now = True
         got_flash_activity = threading.Event()
+        flash_stop = threading.Event()
+        flash_state_lock = threading.Lock()
+        flash_state: dict = {
+            "phase": "waiting",
+            "hint": "等待挖煤连接与刷前校验...",
+            "io_baseline": None,
+            "explicit_pct": None,
+            "announced_notes": set(),
+        }
+        flash_started_at = time.monotonic()
 
         def on_wait_timeout() -> None:
             if not got_flash_activity.is_set() and self.flashing_now:
                 self._post_ui(
                     lambda: self._append_log(
-                        "[等待挖煤超过 20 秒排查提示] 仍未检测到挖煤设备！请依次检查：\n"
-                        "  1. 手机屏幕是否已进入蓝绿色 Download Mode 界面；\n"
-                        "  2. 尝试换主板后置 USB 口或更换原装数据线；\n"
-                        "  3. 点击顶部「三星 USB 驱动」安装官方驱动，或停止后切换 USB 后端（vcom ↔ nusb）重试。"
+                        "[等待挖煤超过 35 秒排查提示] 仍未进入刷写通信！请依次检查：\n"
+                        "  1. 若刚点击开刷，samloader 会先做十几秒内部校验再握手，请再稍等片刻；\n"
+                        "  2. 确认手机屏幕已进入蓝绿色 Download Mode 界面；\n"
+                        "  3. 如长时间无响应，可换主板后置 USB 口/原装线，或停止后切换 USB 后端（vcom ↔ nusb）重试。"
                     )
                 )
 
-        watchdog = threading.Timer(20.0, on_wait_timeout)
+        def flash_monitor() -> None:
+            samples: deque[tuple[float, int]] = deque(maxlen=6)
+            while not flash_stop.wait(1.0):
+                now = time.monotonic()
+                elapsed = format_duration(now - flash_started_at)
+                pid = self.runner.current_pid if self.runner else None
+                io = get_process_io_bytes(pid) if pid else None
+
+                with flash_state_lock:
+                    phase = str(flash_state["phase"])
+                    hint = str(flash_state["hint"])
+                    explicit_pct = flash_state["explicit_pct"]
+                    baseline = flash_state["io_baseline"]
+                    if phase == "flashing" and baseline is None and io is not None:
+                        flash_state["io_baseline"] = io
+                        baseline = io
+
+                if phase == "flashing":
+                    pct: Optional[float] = explicit_pct
+                    transferred = 0
+                    speed_bps = 0.0
+                    if io is not None and baseline is not None:
+                        delta_read = max(0, io[0] - baseline[0])
+                        delta_write = max(0, io[1] - baseline[1])
+                        transferred = max(delta_write, delta_read)
+                        if samples and transferred < samples[-1][1]:
+                            samples.clear()
+                        samples.append((now, transferred))
+                        if len(samples) >= 2:
+                            dt = samples[-1][0] - samples[0][0]
+                            db = samples[-1][1] - samples[0][1]
+                            if dt > 0 and db > 0:
+                                speed_bps = db / dt
+                        if pct is None and total_fw_bytes > 0 and delta_read > 0:
+                            pct = min(99.0, (delta_read / total_fw_bytes) * 100.0)
+
+                    speed_str = format_speed(speed_bps)
+                    if pct is not None:
+                        self._post_ui(lambda p=pct: self._set_progress(p))
+                        status_text = (
+                            f"步骤 4/4：刷写分区中 ~{pct:.0f}% | 已传输 {format_bytes(transferred)} / {total_fw_str} "
+                            f"| 速率 {speed_str} | 已耗时 {elapsed}（切勿拔线）"
+                        )
+                        log_line = (
+                            f"[刷写进度] ~{pct:.0f}% | 已传输 {format_bytes(transferred)} / {total_fw_str} "
+                            f"| 速率 {speed_str} | 已耗时 {elapsed}（请同步看手机进度条，全程切勿拔线）"
+                        )
+                    else:
+                        status_text = f"步骤 4/4：{hint} | 已耗时 {elapsed}（请同步看手机进度条，切勿拔线）"
+                        log_line = f"[刷写进行中] {hint} | 已耗时 {elapsed}（大分区耗时约 2~5 分钟，全程切勿拔线）"
+                    self._post_ui(lambda s=status_text: self.var_status.set(s))
+                    self._post_ui(lambda l=log_line: self._append_log(l, replace_last=True))
+                elif phase == "waiting" and io is not None and io[0] > 0 and total_fw_bytes > 0:
+                    pre_read = min(io[0], total_fw_bytes)
+                    pre_pct = min(99.0, (io[0] / total_fw_bytes) * 100.0)
+                    status_text = (
+                        f"步骤 4/4：刷前内核校验中 {pre_pct:.0f}% ({format_bytes(pre_read)} / {total_fw_str}) "
+                        f"| 已耗时 {elapsed}（完成后自动握手刷入）"
+                    )
+                    self._post_ui(lambda s=status_text: self.var_status.set(s))
+                else:
+                    self._post_ui(lambda h=hint, e=elapsed: self.var_status.set(f"步骤 4/4：{h} | 已耗时 {e}（切勿拔线）"))
+
+        watchdog = threading.Timer(35.0, on_wait_timeout)
         watchdog.daemon = True
         watchdog.start()
+        mon_thread = threading.Thread(target=flash_monitor, daemon=True)
+        mon_thread.start()
 
         try:
             assert self.runner is not None
@@ -1543,30 +1794,80 @@ class SamsungU1FlasherApp:
                 if "waiting" not in line.lower():
                     got_flash_activity.set()
                 self._post_ui(lambda l=line, cr=is_cr: self._append_log(l, replace_last=cr))
+                phase_key, cn_hint, extra_note = explain_samloader_flash_line(line)
+                if phase_key or cn_hint or extra_note:
+                    should_emit_note = False
+                    with flash_state_lock:
+                        if phase_key:
+                            prev_phase = flash_state["phase"]
+                            flash_state["phase"] = phase_key
+                            if phase_key == "flashing" and prev_phase != "flashing":
+                                pid = self.runner.current_pid if self.runner else None
+                                flash_state["io_baseline"] = get_process_io_bytes(pid) if pid else None
+                        if cn_hint:
+                            flash_state["hint"] = cn_hint
+                        if extra_note and extra_note not in flash_state["announced_notes"]:
+                            flash_state["announced_notes"].add(extra_note)
+                            should_emit_note = True
+                    if cn_hint:
+                        elapsed = format_duration(time.monotonic() - flash_started_at)
+                        self._post_ui(lambda h=cn_hint, e=elapsed: self.var_status.set(f"步骤 4/4：{h} | 已耗时 {e}（切勿拔线）"))
+                    if should_emit_note and extra_note:
+                        self._post_ui(lambda n=extra_note: self._append_log(n))
 
-            code, _ = self.runner.run(
+            def on_flash_progress(pct: Optional[float]) -> None:
+                if pct is None:
+                    return
+                got_flash_activity.set()
+                with flash_state_lock:
+                    flash_state["explicit_pct"] = pct
+                self._post_ui(lambda p=pct: self._set_progress(p))
+
+            code, out = self.runner.run(
                 flash_args,
                 on_line=on_flash_line,
-                on_progress=lambda pct: (got_flash_activity.set(), self._post_ui(lambda p=pct: self._set_progress(p))),
+                on_progress=on_flash_progress,
             )
         finally:
             watchdog.cancel()
+            flash_stop.set()
+            mon_thread.join(timeout=2.0)
             self.flashing_now = False
 
         if self._check_cancelled():
             return
 
         if code == 0:
+            elapsed = format_duration(time.monotonic() - flash_started_at)
             self._post_ui(lambda: self._set_progress(100))
-            self._post_ui(lambda: self._set_device_badge("刷机已完成", True))
-            self._post_ui(lambda: self.var_status.set("刷机成功！手机正在重启，首次开机耗时 3–5 分钟请耐心等待。"))
-            self._post_ui(lambda: messagebox.showinfo("刷机完成", "固件刷入成功！\n手机正在重启，首次开机较慢请耐心等待。"))
+            self._post_ui(lambda: self._set_device_badge("刷机已完成 · 可安全拔线", True))
+            if auto_reboot:
+                done_status = f"刷机成功（耗时 {elapsed}）！现在可以安全拔掉数据线，手机正在自动重启（首次开机约 3–5 分钟）。"
+                done_log = f"[刷机完成] 固件已全部写入并结束会话（耗时 {elapsed}），现在可以安全拔掉数据线！手机正在自动重启，首次开机约 3–5 分钟。"
+                done_dialog = (
+                    f"固件刷入成功（总耗时 {elapsed}）！\n\n"
+                    "现在可以安全拔掉数据线了。\n"
+                    "手机正在自动重启，首次开机耗时约 3–5 分钟（停在 Samsung Logo 属正常现象），请耐心等待进入桌面。"
+                )
+            else:
+                done_status = f"刷机成功（耗时 {elapsed}）！现在可以安全拔掉数据线，长按「音量减 + 电源键」约 7 秒手动重启。"
+                done_log = f"[刷机完成] 固件已全部写入并结束会话（耗时 {elapsed}），现在可以安全拔掉数据线！（未勾选自动重启，请长按音量减 + 电源键约 7 秒重启）"
+                done_dialog = (
+                    f"固件刷入成功（总耗时 {elapsed}）！\n\n"
+                    "现在可以安全拔掉数据线了。\n"
+                    "由于未勾选「刷完自动重启」，请长按手机「音量减 + 电源键」约 7 秒手动重启进入系统。"
+                )
+            self._post_ui(lambda l=done_log: self._append_log(l))
+            self._post_ui(lambda s=done_status: self.var_status.set(s))
+            self._post_ui(lambda d=done_dialog: messagebox.showinfo("刷机完成 — 可安全拔线", d))
         else:
-            self._post_ui(lambda: self.var_status.set("刷机返回错误，请查看日志（不用慌，可重新进挖煤点「一键还原原厂/救砖」恢复）"))
+            err_lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip()]
+            err_detail = err_lines[-1] if err_lines else "未知错误"
+            self._post_ui(lambda d=err_detail: self.var_status.set(f"刷机未完成：{d}"))
             self._post_ui(
-                lambda: messagebox.showerror(
+                lambda d=err_detail: messagebox.showerror(
                     "刷机未完成",
-                    "刷入过程中返回错误，请查看底部日志。\n\n"
+                    f"刷入过程中返回错误：\n{d}\n\n"
                     "安全提示：只要手机还能进入蓝绿挖煤界面（Download Mode），就不会真变砖！\n"
                     "排查步骤：\n"
                     "1. 检查手机屏幕红字是否提示 SW REV CHECK FAIL（BL 不可降级）；\n"
@@ -1603,8 +1904,14 @@ class SamsungU1FlasherApp:
                 if self._check_cancelled():
                     return
                 if code == 0:
-                    self._post_ui(lambda: self.var_status.set(f"CSC 销售码已修改为 {code_str}，手机重启后生效"))
-                    self._post_ui(lambda: messagebox.showinfo("修改完成", f"CSC 销售码写入指令已成功执行（目标：{code_str}）。"))
+                    self._post_ui(lambda: self._set_device_badge("CSC 写入完成 · 可安全拔线", True))
+                    self._post_ui(lambda: self.var_status.set(f"CSC 销售码已修改为 {code_str}！现在可以安全拔掉数据线，手机重启后生效。"))
+                    self._post_ui(
+                        lambda: messagebox.showinfo(
+                            "修改完成 — 可安全拔线",
+                            f"CSC 销售码已成功写入为 {code_str}！\n\n现在可以安全拔掉数据线，等待手机重启生效即可。",
+                        )
+                    )
                 else:
                     self._post_ui(lambda: self.var_status.set("修改 CSC 失败，请查看日志详情"))
             finally:
